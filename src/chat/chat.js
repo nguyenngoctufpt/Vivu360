@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { View, Text, Image, Pressable, ScrollView, StyleSheet, TextInput, Modal, Dimensions, Alert, Platform, StatusBar } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
   X,
@@ -15,12 +16,39 @@ import {
   Camera,
   Check,
   CheckCheck,
-  ChevronLeft
+  ChevronLeft,
+  MapPin,
+  ListChecks,
+  BarChart3,
+  Bot
 } from 'lucide-react-native';
 
 import { UserProfileModal } from '../social';
+import {
+  getGroups,
+  createGroup as apiCreateGroup,
+  addGroupMember,
+  removeGroupMember,
+  generateUserId,
+  getLocations,
+  createLocation,
+  getChecklists,
+  createChecklist,
+  getPolls,
+  createPoll,
+  getAIChats,
+  createAIChat,
+  sendAIChatMessage,
+  sendAIInstantMessage,
+  votePoll,
+  getItineraries,
+  createItinerary,
+  likeLocation,
+} from '../api/groupsApi';
 
 const { width, height } = Dimensions.get('window');
+const GROUP_STORAGE_KEY = 'vivu360.groups';
+const GROUP_OWNER_STORAGE_KEY = 'vivu360.groupOwners';
 
 const getUserAvatarByName = (name) => {
   if (!name) return 'https://i.pravatar.cc/150?img=11';
@@ -97,6 +125,11 @@ const getUserRankColors = (name) => {
   }
 };
 
+const isValidObjectId = (value) => {
+  if (!value) return false;
+  return /^[a-fA-F0-9]{24}$/.test(String(value));
+};
+
 const getTagColors = (tag, isDarkMode) => {
   const cleanTag = tag.trim().toLowerCase();
   if (cleanTag.includes('sapa') || cleanTag.includes('phượt')) {
@@ -169,6 +202,7 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
   const [groups, setGroups] = useState(initialGroups);
   const [groupModalVisible, setGroupModalVisible] = useState(false);
   const [chatModalVisible, setChatModalVisible] = useState(false);
+  const [isLoadingGroups, setIsLoadingGroups] = useState(false);
 
   // Form State
   const [newGroupName, setNewGroupName] = useState('');
@@ -177,12 +211,309 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
   // Active Chat State
   const [selectedGroup, setSelectedGroup] = useState(null);
   const [chatInput, setChatInput] = useState('');
+  const [showMemberManagement, setShowMemberManagement] = useState(false);
+  const [groupOwnerMap, setGroupOwnerMap] = useState({});
 
   // User profile modal state
   const [targetUsername, setTargetUsername] = useState('');
   const [profileModalVisible, setProfileModalVisible] = useState(false);
 
+  const [groupError, setGroupError] = useState('');
+  const [groupsError, setGroupsError] = useState('');
+  const [memberInput, setMemberInput] = useState('');
+  const [memberActionError, setMemberActionError] = useState('');
+  const [memberActionSuccess, setMemberActionSuccess] = useState('');
+  const [composerModalVisible, setComposerModalVisible] = useState(false);
+  const [composerMode, setComposerMode] = useState(null);
+  const [sharedResources, setSharedResources] = useState({
+    locations: [],
+    checklists: [],
+    polls: [],
+    aiChats: [],
+    itineraries: [],
+  });
+  const [isLoadingSharedResources, setIsLoadingSharedResources] = useState(false);
+  const [composerForm, setComposerForm] = useState({
+    location: '',
+    detail: '',
+    checklist: ['', ''],
+    pollTitle: '',
+    pollOptions: ['', ''],
+    itineraryTitle: '',
+    itineraryDays: '1',
+    itineraryDescription: '',
+    itineraryActivities: ['', ''],
+    aiPrompt: '',
+  });
+  const [pollSelections, setPollSelections] = useState({});
   const messageStreamRef = useRef(null);
+
+  const currentUserId = useMemo(
+    () => currentUser?._id?.toString() || generateUserId(currentUser?.email || currentUser?.name),
+    [currentUser?._id, currentUser?.email, currentUser?.name]
+  );
+  const currentUserName = useMemo(
+    () => currentUser?.name || 'Bạn',
+    [currentUser?.name]
+  );
+
+  const normalizeMemberId = (member) => {
+    if (!member) return null;
+    if (typeof member === 'string') return member;
+    if (member._id) return member._id.toString();
+    return String(member);
+  };
+
+  const getCurrentUserIdentityCandidates = () => {
+    const values = [
+      currentUser?._id?.toString(),
+      currentUser?.uid,
+      currentUser?.id,
+      currentUser?.email,
+      currentUser?.name,
+      currentUserId,
+    ];
+
+    return values
+      .filter(Boolean)
+      .map((value) => String(value).trim())
+      .filter((value) => value.length > 0);
+  };
+
+  const matchesCurrentUserIdentity = (candidate) => {
+    if (!candidate) return false;
+
+    if (typeof candidate === 'object') {
+      const objectValues = [
+        candidate._id,
+        candidate.id,
+        candidate.uid,
+        candidate.email,
+        candidate.name,
+        candidate.username,
+        candidate.ownerId,
+        candidate.ownerEmail,
+        candidate.ownerName,
+      ];
+      return objectValues.some((value) => getCurrentUserIdentityCandidates().includes(String(value).trim()));
+    }
+
+    return getCurrentUserIdentityCandidates().includes(String(candidate).trim());
+  };
+
+  const getMemberLabel = (member) => {
+    if (!member) return 'Thành viên ẩn';
+    if (typeof member === 'string') return member;
+    return member.name || member.username || member._id?.toString() || 'Thành viên ẩn';
+  };
+
+  const isGroupMember = (group) => {
+    if (!group?.memberList?.length) return false;
+    return group.memberList.some((member) => {
+      if (!member) return false;
+      return matchesCurrentUserIdentity(member);
+    });
+  };
+
+  const isGroupCreator = (group) => {
+    if (!group) return false;
+
+    const candidates = [
+      group.creatorId,
+      group.createdBy,
+      group.creator?.id,
+      group.creator?._id,
+      group.creator?.email,
+      group.creator?.name,
+      group.creator?.username,
+      group.creator,
+      group.memberList?.[0],
+      group.members?.[0],
+    ];
+
+    return candidates.some((candidate) => matchesCurrentUserIdentity(candidate));
+  };
+
+  const isCurrentMember = isGroupMember(selectedGroup);
+  const isCurrentGroupCreator = isGroupCreator(selectedGroup);
+
+  const persistGroups = async (nextGroups) => {
+    try {
+      await AsyncStorage.setItem(GROUP_STORAGE_KEY, JSON.stringify(nextGroups));
+    } catch (error) {
+      console.warn('Failed to save groups', error);
+    }
+  };
+
+  const persistGroupOwnerMap = async (nextMap) => {
+    try {
+      await AsyncStorage.setItem(GROUP_OWNER_STORAGE_KEY, JSON.stringify(nextMap));
+    } catch (error) {
+      console.warn('Failed to save group owner map', error);
+    }
+  };
+
+  const mergeGroups = (storedGroups = [], remoteGroups = []) => {
+    const storedMap = new Map((storedGroups || []).map((group) => [group.id || group._id, group]));
+    return remoteGroups.map((group) => {
+      const existing = storedMap.get(group.id || group._id);
+      if (!existing) return group;
+      return {
+        ...group,
+        messages: existing.messages || group.messages || [],
+        lastMessage: existing.lastMessage || group.lastMessage,
+        memberList: existing.memberList || group.memberList || [],
+        memberIds: existing.memberIds || group.memberIds || [],
+        creator: existing.creator || group.creator,
+        creatorId: existing.creatorId || group.creatorId,
+      };
+    });
+  };
+
+  const updateGroupOwnerMap = (groupId, ownerId) => {
+    if (!groupId) return;
+    setGroupOwnerMap((prev) => {
+      const next = { ...prev };
+      if (ownerId) {
+        next[groupId] = {
+          id: currentUserId,
+          email: currentUser?.email,
+          name: currentUser?.name,
+          _id: currentUser?._id?.toString(),
+        };
+      } else {
+        delete next[groupId];
+      }
+      void persistGroupOwnerMap(next);
+      return next;
+    });
+  };
+
+  const normalizeGroupData = (group, forceOwner = false) => {
+    const groupId = group?._id || group?.id;
+    const memberList = Array.isArray(group?.memberList) ? group.memberList : Array.isArray(group?.members) ? group.members : [];
+    const memberIds = memberList.map(normalizeMemberId).filter(Boolean);
+    const hasCurrentUserAsMember = memberIds.some((memberId) => matchesCurrentUserIdentity(memberId));
+    const persistedOwner = groupId ? groupOwnerMap[groupId] : null;
+    const persistedOwnerMatches = persistedOwner ? matchesCurrentUserIdentity(persistedOwner) : false;
+    const explicitOwnerMatches = [
+      group?.creatorId,
+      group?.createdBy,
+      persistedOwner?.id,
+      persistedOwner?.ownerId,
+      group?.creator?.id,
+      group?.creator?._id,
+      group?.creator?.email,
+      group?.creator?.name,
+      group?.creator?.username,
+      normalizeMemberId(group?.creator),
+      normalizeMemberId(group?.creator?._id),
+      normalizeMemberId(group?.creator?.id),
+    ].some((value) => Boolean(value) && String(value).trim() === String(currentUserId).trim());
+    const shouldForceOwner = forceOwner || explicitOwnerMatches || persistedOwnerMatches || (!group?.creatorId && !group?.createdBy && !group?.creator && !group?.creator?._id && !group?.creator?.id && hasCurrentUserAsMember);
+
+    const creatorId = shouldForceOwner
+      ? currentUserId
+      : (persistedOwner?.id || persistedOwner?.ownerId || group?.creatorId || group?.createdBy || normalizeMemberId(group?.creator) || normalizeMemberId(group?.creator?._id) || normalizeMemberId(group?.creator?.id) || memberIds[0] || currentUserId);
+
+    return {
+      id: groupId,
+      name: group?.name || 'Nhóm trò chuyện',
+      tag: group?.tag || 'Du lịch',
+      members: memberIds.length || group?.members?.length || 0,
+      image: group?.creator?.image || group?.image || 'https://images.unsplash.com/photo-1504893524553-b855bce32c67?auto=format&fit=crop&w=300&q=80',
+      lastMessage: group?.lastMessage || 'Nhóm vừa được tạo',
+      messages: group?.messages || [],
+      creator: shouldForceOwner ? currentUser : (group?.creator || null),
+      creatorId,
+      memberList,
+      memberIds,
+    };
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    const loadStoredData = async () => {
+      try {
+        const [groupsRaw, ownerRaw] = await Promise.all([
+          AsyncStorage.getItem(GROUP_STORAGE_KEY),
+          AsyncStorage.getItem(GROUP_OWNER_STORAGE_KEY),
+        ]);
+
+        if (mounted) {
+          const storedGroups = groupsRaw ? JSON.parse(groupsRaw) : [];
+          if (storedGroups.length) {
+            setGroups(storedGroups);
+          }
+          setGroupOwnerMap(ownerRaw ? JSON.parse(ownerRaw) : {});
+        }
+      } catch (error) {
+        console.warn('Failed to load stored group data', error);
+      }
+    };
+
+    loadStoredData();
+    return () => { mounted = false; };
+  }, []);
+
+  const handleJoinGroupDirect = async (group) => {
+    if (!group) return;
+    if (isGroupMember(group)) {
+      Alert.alert('Bạn đã là thành viên', 'Bạn đã tham gia nhóm này rồi.');
+      return;
+    }
+
+    try {
+      const updated = await addGroupMember(group.id, currentUserId);
+      const normalized = normalizeGroupData({
+        ...updated,
+        memberList: updated.members || group.memberList || [],
+        members: updated.members || group.memberList || [],
+        image: updated.creator?.image || group.image,
+        lastMessage: group.lastMessage,
+        messages: group.messages || [],
+      }, true);
+      if (normalized.id) {
+        updateGroupOwnerMap(normalized.id, currentUserId);
+      }
+      setGroups((prev) => {
+        const nextGroups = prev.map((item) => (item.id === group.id ? normalized : item));
+        void persistGroups(nextGroups);
+        return nextGroups;
+      });
+      setSelectedGroup(normalized);
+      Alert.alert('Thành công', 'Bạn đã tham gia vào nhóm.');
+    } catch (error) {
+      Alert.alert('Lỗi', error.message);
+    }
+  };
+
+  // Load groups from backend
+  useEffect(() => {
+    let mounted = true;
+    const loadGroups = async () => {
+      setIsLoadingGroups(true);
+      try {
+        const remoteGroups = await getGroups();
+        if (mounted) {
+          const storedRaw = await AsyncStorage.getItem(GROUP_STORAGE_KEY);
+          const storedGroups = storedRaw ? JSON.parse(storedRaw) : [];
+          const mergedGroups = mergeGroups(storedGroups, remoteGroups).map((group) => normalizeGroupData(group, false));
+          setGroups(mergedGroups);
+          void persistGroups(mergedGroups);
+          setGroupsError('');
+        }
+      } catch (error) {
+        if (mounted) {
+          setGroupsError(error.message);
+        }
+      } finally {
+        if (mounted) setIsLoadingGroups(false);
+      }
+    };
+    loadGroups();
+    return () => { mounted = false; };
+  }, [currentUserId, groupOwnerMap]);
 
   // Scroll to bottom of message stream when chat opens or messages change
   useEffect(() => {
@@ -193,36 +524,550 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
     }
   }, [chatModalVisible, selectedGroup?.messages?.length]);
 
-  // Submit Group
-  const handleSubmitGroup = () => {
-    if (!newGroupName.trim()) return;
+  useEffect(() => {
+    let mounted = true;
 
-    const defaultImages = [
-      'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=300&q=80',
-      'https://images.unsplash.com/photo-1504893524553-b855bce32c67?auto=format&fit=crop&w=300&q=80',
-      'https://images.unsplash.com/photo-1500375592092-40eb2168fd21?auto=format&fit=crop&w=300&q=80'
-    ];
+    const loadSharedResources = async () => {
+      if (!selectedGroup?.id) {
+        if (mounted) {
+          setSharedResources({ locations: [], checklists: [], polls: [], aiChats: [], itineraries: [] });
+        }
+        return;
+      }
 
-    const newGroupObj = {
-      id: Date.now(),
-      name: newGroupName,
-      tag: newGroupTag.trim() || 'Du lịch',
-      members: 1,
-      image: defaultImages[Math.floor(Math.random() * defaultImages.length)],
-      lastMessage: 'Hệ thống: Nhóm vừa được khởi tạo bởi bạn',
-      messages: []
+      setIsLoadingSharedResources(true);
+      try {
+        const [locations, checklists, polls, aiChats, itineraries] = await Promise.all([
+          getLocations({ groupId: isValidObjectId(selectedGroup.id) ? selectedGroup.id : undefined, userId: currentUserId }),
+          getChecklists({ groupId: isValidObjectId(selectedGroup.id) ? selectedGroup.id : undefined, userId: currentUserId }),
+          getPolls({ groupId: isValidObjectId(selectedGroup.id) ? selectedGroup.id : undefined, userId: currentUserId }),
+          getAIChats({ userId: currentUserId }),
+          getItineraries({ groupId: isValidObjectId(selectedGroup.id) ? selectedGroup.id : undefined, userId: currentUserId }),
+        ]);
+
+        if (mounted) {
+          const filteredAIChats = Array.isArray(aiChats)
+            ? aiChats.filter((chat) => {
+                const groupId = chat?.groupId;
+                return !groupId || groupId === selectedGroup.id || groupId?._id === selectedGroup.id || groupId?.id === selectedGroup.id;
+              })
+            : [];
+
+          setSharedResources({
+            locations: Array.isArray(locations) ? locations : [],
+            checklists: Array.isArray(checklists) ? checklists : [],
+            polls: Array.isArray(polls) ? polls : [],
+            aiChats: filteredAIChats,
+            itineraries: Array.isArray(itineraries) ? itineraries : [],
+          });
+        }
+      } catch (error) {
+        if (mounted) {
+          setSharedResources({ locations: [], checklists: [], polls: [], aiChats: [], itineraries: [] });
+        }
+      } finally {
+        if (mounted) {
+          setIsLoadingSharedResources(false);
+        }
+      }
     };
 
-    setGroups([newGroupObj, ...groups]);
-    setNewGroupName('');
-    setNewGroupTag('');
-    setGroupModalVisible(false);
+    loadSharedResources();
+    return () => {
+      mounted = false;
+    };
+  }, [selectedGroup?.id, currentUserId]);
+
+  // Submit Group
+  const handleSubmitGroup = async () => {
+    if (!newGroupName.trim()) return;
+
+    const creatorId = currentUserId;
+
+    const newGroupObj = {
+      name: newGroupName,
+      tag: newGroupTag.trim() || 'Du lịch',
+      creator: creatorId,
+      members: [creatorId],
+    };
+
+    try {
+      const created = await apiCreateGroup(newGroupObj);
+      const groupData = normalizeGroupData({
+        ...created,
+        memberList: created.members || [],
+        members: created.members || [],
+        lastMessage: 'Hệ thống: Nhóm vừa được khởi tạo bởi bạn',
+        messages: [],
+      }, true);
+      if (groupData.id) {
+        updateGroupOwnerMap(groupData.id, currentUserId);
+      }
+      setGroups((prev) => {
+        const nextGroups = [groupData, ...prev];
+        void persistGroups(nextGroups);
+        return nextGroups;
+      });
+      setNewGroupName('');
+      setNewGroupTag('');
+      setGroupModalVisible(false);
+      setGroupError('');
+    } catch (error) {
+      setGroupError(error.message);
+    }
+  };
+
+  const handleJoinGroup = async () => {
+    if (!selectedGroup) return;
+    if (isCurrentMember) {
+      Alert.alert('Bạn đã là thành viên', 'Bạn đã tham gia nhóm này rồi.');
+      return;
+    }
+
+    try {
+      const updated = await addGroupMember(selectedGroup.id, currentUserId);
+      const normalized = normalizeGroupData({
+        ...updated,
+        memberList: updated.members || selectedGroup.memberList || [],
+        members: updated.members || selectedGroup.memberList || [],
+        image: updated.creator?.image || selectedGroup.image,
+        lastMessage: selectedGroup.lastMessage,
+        messages: selectedGroup.messages || [],
+      }, true);
+      setGroups((prev) => prev.map((group) => (group.id === selectedGroup.id ? normalized : group)));
+      setSelectedGroup(normalized);
+      Alert.alert('Thành công', 'Bạn đã tham gia vào nhóm.');
+    } catch (error) {
+      Alert.alert('Lỗi', error.message);
+    }
+  };
+
+  const handleAddMember = async () => {
+    if (!selectedGroup) return;
+    if (!memberInput.trim()) {
+      setMemberActionError('Vui lòng nhập ID thành viên.');
+      setMemberActionSuccess('');
+      return;
+    }
+    setMemberActionError('');
+
+    try {
+      const updated = await addGroupMember(selectedGroup.id, memberInput.trim());
+      const normalized = normalizeGroupData({
+        ...updated,
+        memberList: updated.members || selectedGroup.memberList || [],
+        members: updated.members || selectedGroup.memberList || [],
+        image: updated.creator?.image || selectedGroup.image,
+        lastMessage: selectedGroup.lastMessage,
+        messages: selectedGroup.messages || [],
+      }, true);
+      setGroups((prev) => {
+        const nextGroups = prev.map((group) => (group.id === selectedGroup.id ? normalized : group));
+        void persistGroups(nextGroups);
+        return nextGroups;
+      });
+      setSelectedGroup(normalized);
+      setMemberActionSuccess('Đã thêm thành viên thành công.');
+      setMemberInput('');
+    } catch (error) {
+      setMemberActionError(error.message);
+      setMemberActionSuccess('');
+    }
+  };
+
+  const handleRemoveMember = async (member) => {
+    if (!selectedGroup) return;
+    const memberId = normalizeMemberId(member);
+    if (!memberId) return;
+    if (memberId === currentUserId) {
+      Alert.alert('Lưu ý', 'Bạn có thể rời nhóm bằng nút Rời nhóm.');
+      return;
+    }
+
+    try {
+      const updated = await removeGroupMember(selectedGroup.id, memberId);
+      const normalized = normalizeGroupData({
+        ...updated,
+        memberList: updated.members || selectedGroup.memberList || [],
+        members: updated.members || selectedGroup.memberList || [],
+        image: updated.creator?.image || selectedGroup.image,
+        lastMessage: selectedGroup.lastMessage,
+        messages: selectedGroup.messages || [],
+      }, true);
+      setGroups((prev) => {
+        const nextGroups = prev.map((group) => (group.id === selectedGroup.id ? normalized : group));
+        void persistGroups(nextGroups);
+        return nextGroups;
+      });
+      setSelectedGroup(normalized);
+      setMemberActionSuccess('Đã xóa thành viên.');
+      setMemberActionError('');
+    } catch (error) {
+      setMemberActionError(error.message);
+      setMemberActionSuccess('');
+    }
+  };
+
+  const handleLeaveGroup = async () => {
+    if (!selectedGroup) return;
+    if (!isCurrentMember) {
+      Alert.alert('Lỗi', 'Bạn chưa là thành viên nhóm này.');
+      return;
+    }
+
+    try {
+      const updated = await removeGroupMember(selectedGroup.id, currentUserId);
+      const normalized = normalizeGroupData({
+        ...updated,
+        memberList: updated.members || selectedGroup.memberList || [],
+        members: updated.members || selectedGroup.memberList || [],
+        image: updated.creator?.image || selectedGroup.image,
+        lastMessage: updated.lastMessage,
+        messages: updated.messages || selectedGroup.messages || [],
+      }, true);
+      if (normalized.id) {
+        updateGroupOwnerMap(normalized.id, currentUserId);
+      }
+      setGroups((prev) => {
+        const nextGroups = prev.map((group) => (group.id === selectedGroup.id ? normalized : group));
+        void persistGroups(nextGroups);
+        return nextGroups;
+      });
+      setSelectedGroup(normalized);
+      Alert.alert('Đã rời nhóm', 'Bạn đã rời nhóm này.');
+    } catch (error) {
+      Alert.alert('Lỗi', error.message);
+    }
   };
 
   // Open Chat Room
   const handleOpenChat = (group) => {
-    setSelectedGroup(group);
+    setSelectedGroup(normalizeGroupData(group, true));
+    setMemberActionError('');
+    setMemberActionSuccess('');
+    setShowMemberManagement(false);
     setChatModalVisible(true);
+  };
+
+  const handleLikeLocation = (locationId) => {
+    likeLocation(locationId, currentUserId).catch((error) => {
+      Alert.alert('Lỗi', error.message);
+    });
+  };
+
+  const handlePollVote = (pollId, optionId) => {
+    votePoll(pollId, { userId: currentUserId, optionId }).catch((error) => {
+      Alert.alert('Lỗi', error.message);
+    });
+  };
+
+  const resetComposerForm = () => {
+    setComposerForm({
+      location: '',
+      detail: '',
+      checklist: ['', ''],
+      pollTitle: '',
+      pollOptions: ['', ''],
+      itineraryTitle: '',
+      itineraryDays: '1',
+      itineraryDescription: '',
+      itineraryActivities: ['', ''],
+      aiPrompt: '',
+    });
+  };
+
+  const openComposer = (mode) => {
+    setComposerMode(mode);
+    resetComposerForm();
+    setComposerModalVisible(true);
+  };
+
+  const updateComposerField = (field, value) => {
+    setComposerForm((prev) => ({ ...prev, [field]: value }));
+  };
+
+  const addChecklistItem = () => {
+    setComposerForm((prev) => ({ ...prev, checklist: [...prev.checklist, ''] }));
+  };
+
+  const updateChecklistItem = (index, value) => {
+    setComposerForm((prev) => ({
+      ...prev,
+      checklist: prev.checklist.map((item, itemIndex) => (itemIndex === index ? value : item)),
+    }));
+  };
+
+  const removeChecklistItem = (index) => {
+    setComposerForm((prev) => ({
+      ...prev,
+      checklist: prev.checklist.filter((_, itemIndex) => itemIndex !== index),
+    }));
+  };
+
+  const addPollOption = () => {
+    setComposerForm((prev) => ({ ...prev, pollOptions: [...prev.pollOptions, ''] }));
+  };
+
+  const updatePollOption = (index, value) => {
+    setComposerForm((prev) => ({
+      ...prev,
+      pollOptions: prev.pollOptions.map((item, itemIndex) => (itemIndex === index ? value : item)),
+    }));
+  };
+
+  const addItineraryActivity = () => {
+    setComposerForm((prev) => ({ ...prev, itineraryActivities: [...prev.itineraryActivities, ''] }));
+  };
+
+  const updateItineraryActivity = (index, value) => {
+    setComposerForm((prev) => ({
+      ...prev,
+      itineraryActivities: prev.itineraryActivities.map((item, itemIndex) => (itemIndex === index ? value : item)),
+    }));
+  };
+
+  const removeItineraryActivity = (index) => {
+    setComposerForm((prev) => ({
+      ...prev,
+      itineraryActivities: prev.itineraryActivities.filter((_, itemIndex) => itemIndex !== index),
+    }));
+  };
+
+  const appendMessageToCurrentGroup = (message) => {
+    if (!selectedGroup) return;
+
+    setGroups((prevGroups) => {
+      const updatedGroups = prevGroups.map((group) => {
+        if (group.id === selectedGroup.id) {
+          const updatedMessages = [...(group.messages || []), message];
+          return {
+            ...group,
+            lastMessage: `${message.user}: ${message.text || 'Đã chia sẻ nội dung'}`,
+            messages: updatedMessages,
+          };
+        }
+        return group;
+      });
+      void persistGroups(updatedGroups);
+      return updatedGroups;
+    });
+
+    setSelectedGroup((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        lastMessage: `${message.user}: ${message.text || 'Đã chia sẻ nội dung'}`,
+        messages: [...(prev.messages || []), message],
+      };
+    });
+  };
+
+  const handleSubmitComposer = async () => {
+    if (!selectedGroup || !composerMode) return;
+
+    if (composerMode === 'location') {
+      const location = composerForm.location.trim();
+      const detail = composerForm.detail.trim();
+      if (!location) {
+        Alert.alert('Thiếu thông tin', 'Vui lòng nhập tên địa điểm.');
+        return;
+      }
+
+      try {
+        const payload = {
+          title: location,
+          description: detail || 'Địa điểm được chia sẻ từ nhóm chat',
+          latitude: 16.0471,
+          longitude: 108.2062,
+          address: location,
+          category: 'other',
+          image: 'https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?auto=format&fit=crop&w=800&q=80',
+          sharedBy: currentUserId,
+          sharedWith: [currentUserId],
+        };
+
+        if (isValidObjectId(selectedGroup.id)) {
+          payload.group = selectedGroup.id;
+        }
+
+        const createdLocation = await createLocation(payload);
+        const newMessage = {
+          id: createdLocation?._id || Date.now(),
+          user: currentUserName,
+          text: `${location}${detail ? ` — ${detail}` : ''}`,
+          type: 'location',
+          payload: { location, detail, apiId: createdLocation?._id || null },
+        };
+        appendMessageToCurrentGroup(newMessage);
+        setComposerModalVisible(false);
+        setComposerMode(null);
+        resetComposerForm();
+      } catch (error) {
+        Alert.alert('Lỗi kết nối', error.message || 'Không thể chia sẻ địa điểm');
+      }
+      return;
+    }
+
+    if (composerMode === 'checklist') {
+      const items = composerForm.checklist.map((item) => item.trim()).filter(Boolean);
+      if (!items.length) {
+        Alert.alert('Thiếu thông tin', 'Vui lòng nhập ít nhất một việc cần làm.');
+        return;
+      }
+
+      try {
+        const payload = {
+          title: 'Checklist chuyến đi',
+          description: 'Danh sách việc cần làm từ nhóm chat',
+          createdBy: currentUserId,
+          items: items.map((item) => ({ title: item, completed: false, priority: 'medium' })),
+          sharedWith: [currentUserId],
+        };
+
+        if (isValidObjectId(selectedGroup.id)) {
+          payload.group = selectedGroup.id;
+        }
+
+        const createdChecklist = await createChecklist(payload);
+        const newMessage = {
+          id: createdChecklist?._id || Date.now(),
+          user: currentUserName,
+          text: 'Checklist chuyến đi',
+          type: 'checklist',
+          payload: { title: 'Checklist chuyến đi', items, apiId: createdChecklist?._id || null },
+        };
+        appendMessageToCurrentGroup(newMessage);
+        setComposerModalVisible(false);
+        setComposerMode(null);
+        resetComposerForm();
+      } catch (error) {
+        Alert.alert('Lỗi kết nối', error.message || 'Không thể tạo checklist');
+      }
+      return;
+    }
+
+    if (composerMode === 'poll') {
+      const title = composerForm.pollTitle.trim();
+      const options = composerForm.pollOptions.map((item) => item.trim()).filter(Boolean);
+      if (!title || options.length < 2) {
+        Alert.alert('Thiếu thông tin', 'Vui lòng nhập tiêu đề và ít nhất 2 lựa chọn.');
+        return;
+      }
+
+      try {
+        const payload = {
+          question: title,
+          description: 'Bình chọn từ nhóm chat',
+          createdBy: currentUserId,
+          options,
+          sharedWith: [currentUserId],
+        };
+
+        if (isValidObjectId(selectedGroup.id)) {
+          payload.group = selectedGroup.id;
+        }
+
+        const createdPoll = await createPoll(payload);
+        const newMessage = {
+          id: createdPoll?._id || Date.now(),
+          user: currentUserName,
+          text: title,
+          type: 'poll',
+          payload: { title, options, apiId: createdPoll?._id || null },
+        };
+        appendMessageToCurrentGroup(newMessage);
+        setComposerModalVisible(false);
+        setComposerMode(null);
+        resetComposerForm();
+      } catch (error) {
+        Alert.alert('Lỗi kết nối', error.message || 'Không thể tạo poll');
+      }
+      return;
+    }
+
+    if (composerMode === 'itinerary') {
+      const title = composerForm.itineraryTitle.trim();
+      const days = parseInt(composerForm.itineraryDays, 10) || 1;
+      const activities = composerForm.itineraryActivities.map((item) => item.trim()).filter(Boolean);
+      const description = composerForm.itineraryDescription.trim();
+
+      if (!title || !activities.length) {
+        Alert.alert('Thiếu thông tin', 'Vui lòng nhập tiêu đề và ít nhất một hoạt động.');
+        return;
+      }
+
+      try {
+        const payload = {
+          title,
+          days,
+          description: description || `Lịch trình ${days} ngày từ nhóm chat`,
+          createdBy: currentUserId,
+          activities: activities.map((activity) => ({ description: activity, day: 1 })),
+          sharedWith: [currentUserId],
+        };
+
+        if (isValidObjectId(selectedGroup.id)) {
+          payload.group = selectedGroup.id;
+        }
+
+        const createdItinerary = await createItinerary(payload);
+        const newMessage = {
+          id: createdItinerary?._id || Date.now(),
+          user: currentUserName,
+          text: `Lịch trình ${days} ngày: ${title}`,
+          type: 'itinerary',
+          payload: {
+            title,
+            days,
+            activities,
+            apiId: createdItinerary?._id || null,
+          },
+        };
+        appendMessageToCurrentGroup(newMessage);
+        setComposerModalVisible(false);
+        setComposerMode(null);
+        resetComposerForm();
+      } catch (error) {
+        Alert.alert('Lỗi kết nối', error.message || 'Không thể tạo lịch trình');
+      }
+      return;
+    }
+
+    if (composerMode === 'ai') {
+      const prompt = composerForm.aiPrompt.trim();
+      if (!prompt) {
+        Alert.alert('Thiếu thông tin', 'Vui lòng nhập câu hỏi cho trợ lý AI.');
+        return;
+      }
+
+      try {
+        // Gọi AI instant message thay vì lưu vào database
+        const aiResult = await sendAIInstantMessage(prompt);
+        const assistantReply = aiResult?.content || 'AI đã nhận câu hỏi của bạn.';
+        
+        const newMessage = {
+          id: Date.now(),
+          user: currentUserName,
+          text: prompt,
+          type: 'ai',
+          payload: {
+            prompt,
+            suggestion: assistantReply,
+            isInstant: true,
+          },
+        };
+        appendMessageToCurrentGroup(newMessage);
+        setComposerModalVisible(false);
+        setComposerMode(null);
+        resetComposerForm();
+      } catch (error) {
+        Alert.alert('Lỗi kết nối', error.message || 'Không thể kết nối trợ lý AI');
+      }
+    }
+  };
+
+  const handleVotePoll = (msgId, optionValue) => {
+    setPollSelections((prev) => ({ ...prev, [msgId]: optionValue }));
   };
 
   // Send Chat message
@@ -231,30 +1076,11 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
 
     const newMessage = {
       id: Date.now(),
-      user: currentUser.name,
+      user: currentUserName,
       text: chatInput
     };
 
-    setGroups(prevGroups =>
-      prevGroups.map(g => {
-        if (g.id === selectedGroup.id) {
-          const updatedMessages = [...(g.messages || []), newMessage];
-          return {
-            ...g,
-            lastMessage: `${currentUser.name}: ${chatInput}`,
-            messages: updatedMessages
-          };
-        }
-        return g;
-      })
-    );
-
-    setSelectedGroup(prev => ({
-      ...prev,
-      lastMessage: `${currentUser.name}: ${chatInput}`,
-      messages: [...(prev.messages || []), newMessage]
-    }));
-
+    appendMessageToCurrentGroup(newMessage);
     setChatInput('');
   };
 
@@ -262,6 +1088,207 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
   const handleOpenUserProfile = (username) => {
     setTargetUsername(username);
     setProfileModalVisible(true);
+  };
+
+  const renderSharedResources = () => {
+    const hasResources = sharedResources.locations.length || sharedResources.checklists.length || sharedResources.polls.length || sharedResources.aiChats.length || sharedResources.itineraries.length;
+
+    if (!hasResources && !isLoadingSharedResources) {
+      return null;
+    }
+
+    return (
+      <View style={[styles.resourceSection, { backgroundColor: isDarkMode ? 'rgba(15, 23, 42, 0.6)' : 'rgba(248, 250, 252, 0.95)', borderColor: theme.border }]}> 
+        <Text style={[styles.resourceSectionTitle, { color: theme.textPrimary }]}>Tài nguyên từ API</Text>
+        {isLoadingSharedResources ? (
+          <Text style={[styles.resourceCardMeta, { color: theme.textSecondary }]}>Đang tải dữ liệu từ server...</Text>
+        ) : null}
+
+        {sharedResources.locations.slice(0, 2).map((location) => (
+          <View key={`location-${location._id || location.id}`} style={[styles.resourceCard, { backgroundColor: isDarkMode ? 'rgba(59, 130, 246, 0.12)' : 'rgba(59, 130, 246, 0.06)', borderColor: isDarkMode ? 'rgba(59, 130, 246, 0.2)' : 'rgba(59, 130, 246, 0.12)' }]}> 
+            <View style={styles.resourceCardHeader}>
+              <MapPin size={12} color="#3b82f6" />
+              <Text style={[styles.resourceCardTitle, { color: theme.textPrimary }]}>{location.title || 'Địa điểm'}</Text>
+            </View>
+            <Text style={[styles.resourceCardMeta, { color: theme.textSecondary }]}>{location.address || location.description || 'Địa điểm được chia sẻ'}</Text>
+          </View>
+        ))}
+
+        {sharedResources.checklists.slice(0, 2).map((checklist) => (
+          <View key={`checklist-${checklist._id || checklist.id}`} style={[styles.resourceCard, { backgroundColor: isDarkMode ? 'rgba(16, 185, 129, 0.12)' : 'rgba(16, 185, 129, 0.06)', borderColor: isDarkMode ? 'rgba(16, 185, 129, 0.2)' : 'rgba(16, 185, 129, 0.12)' }]}> 
+            <View style={styles.resourceCardHeader}>
+              <ListChecks size={12} color="#10b981" />
+              <Text style={[styles.resourceCardTitle, { color: theme.textPrimary }]}>{checklist.title || 'Checklist'}</Text>
+            </View>
+            <Text style={[styles.resourceCardMeta, { color: theme.textSecondary }]}>{Array.isArray(checklist.items) ? `${checklist.items.length} mục` : 'Checklist từ API'}</Text>
+          </View>
+        ))}
+
+        {sharedResources.polls.slice(0, 2).map((poll) => (
+          <View key={`poll-${poll._id || poll.id}`} style={[styles.resourceCard, { backgroundColor: isDarkMode ? 'rgba(245, 158, 11, 0.12)' : 'rgba(245, 158, 11, 0.06)', borderColor: isDarkMode ? 'rgba(245, 158, 11, 0.2)' : 'rgba(245, 158, 11, 0.12)' }]}> 
+            <View style={styles.resourceCardHeader}>
+              <BarChart3 size={12} color="#f59e0b" />
+              <Text style={[styles.resourceCardTitle, { color: theme.textPrimary }]}>{poll.question || poll.title || 'Bình chọn'}</Text>
+            </View>
+            <Text style={[styles.resourceCardMeta, { color: theme.textSecondary }]}>{Array.isArray(poll.options) ? `${poll.options.length} lựa chọn` : 'Poll từ API'}</Text>
+          </View>
+        ))}
+
+        {sharedResources.itineraries.slice(0, 2).map((itinerary) => (
+          <View key={`itinerary-${itinerary._id || itinerary.id}`} style={[styles.resourceCard, { backgroundColor: isDarkMode ? 'rgba(236, 72, 153, 0.12)' : 'rgba(236, 72, 153, 0.06)', borderColor: isDarkMode ? 'rgba(236, 72, 153, 0.2)' : 'rgba(236, 72, 153, 0.12)' }]}> 
+            <View style={styles.resourceCardHeader}>
+              <MapPin size={12} color="#ec4899" />
+              <Text style={[styles.resourceCardTitle, { color: theme.textPrimary }]}>{itinerary.title || 'Lịch trình'}</Text>
+            </View>
+            <Text style={[styles.resourceCardMeta, { color: theme.textSecondary }]}>{itinerary.days || 1} ngày - {Array.isArray(itinerary.activities) ? `${itinerary.activities.length} hoạt động` : 'Lịch trình từ API'}</Text>
+          </View>
+        ))}
+
+        {sharedResources.aiChats.slice(0, 2).map((chat) => (
+          <View key={`ai-${chat._id || chat.id}`} style={[styles.resourceCard, { backgroundColor: isDarkMode ? 'rgba(139, 92, 246, 0.12)' : 'rgba(139, 92, 246, 0.06)', borderColor: isDarkMode ? 'rgba(139, 92, 246, 0.2)' : 'rgba(139, 92, 246, 0.12)' }]}> 
+            <View style={styles.resourceCardHeader}>
+              <Bot size={12} color="#8b5cf6" />
+              <Text style={[styles.resourceCardTitle, { color: theme.textPrimary }]}>{chat.title || chat.topic || 'Trợ lý AI'}</Text>
+            </View>
+            <Text style={[styles.resourceCardMeta, { color: theme.textSecondary }]}>{Array.isArray(chat.messages) ? `${chat.messages.length} tin nhắn` : 'Cuộc trò chuyện AI'}</Text>
+          </View>
+        ))}
+      </View>
+    );
+  };
+
+  const renderMessageContent = (msg, isMe, msgTime) => {
+    if (msg.type === 'location') {
+      const location = msg.payload?.location || 'Địa điểm';
+      const detail = msg.payload?.detail || 'Đã chia sẻ vị trí.';
+      return (
+        <View style={isMe ? styles.meCardWrap : styles.otherCardWrap}>
+          <View style={[styles.msgBubble, isMe ? styles.msgBubbleMe : styles.msgBubbleOther, styles.richCard, { backgroundColor: isMe ? 'rgba(255,255,255,0.16)' : (isDarkMode ? 'rgba(15, 23, 42, 0.75)' : '#ffffff') }]}> 
+            <View style={styles.richCardHeader}>
+              <MapPin size={14} color={isMe ? '#fff' : '#3b82f6'} />
+              <Text style={[styles.richCardTitle, { color: isMe ? '#fff' : theme.textPrimary }]}>Địa điểm</Text>
+            </View>
+            <Text style={[styles.richCardPrimaryText, { color: isMe ? '#fff' : theme.textPrimary }]}>{location}</Text>
+            <Text style={[styles.richCardSecondaryText, { color: isMe ? 'rgba(255,255,255,0.85)' : theme.textSecondary }]}>{detail}</Text>
+          </View>
+          <Text style={[isMe ? styles.msgTimeTextMe : styles.msgTimeTextOther, { color: theme.textMuted }]}>{msgTime}</Text>
+        </View>
+      );
+    }
+
+    if (msg.type === 'checklist') {
+      const items = msg.payload?.items || [];
+      return (
+        <View style={isMe ? styles.meCardWrap : styles.otherCardWrap}>
+          <View style={[styles.msgBubble, isMe ? styles.msgBubbleMe : styles.msgBubbleOther, styles.richCard, { backgroundColor: isMe ? 'rgba(255,255,255,0.16)' : (isDarkMode ? 'rgba(15, 23, 42, 0.75)' : '#ffffff') }]}> 
+            <View style={styles.richCardHeader}>
+              <ListChecks size={14} color={isMe ? '#fff' : '#10b981'} />
+              <Text style={[styles.richCardTitle, { color: isMe ? '#fff' : theme.textPrimary }]}>Checklist</Text>
+            </View>
+            {items.map((item, index) => (
+              <View key={`${msg.id}-${index}`} style={styles.checklistRow}>
+                <Check size={12} color={isMe ? '#fff' : '#10b981'} />
+                <Text style={[styles.richCardSecondaryText, { color: isMe ? 'rgba(255,255,255,0.9)' : theme.textSecondary }]}>{item}</Text>
+              </View>
+            ))}
+          </View>
+          <Text style={[isMe ? styles.msgTimeTextMe : styles.msgTimeTextOther, { color: theme.textMuted }]}>{msgTime}</Text>
+        </View>
+      );
+    }
+
+    if (msg.type === 'poll') {
+      const title = msg.payload?.title || 'Bình chọn';
+      const options = msg.payload?.options || [];
+      return (
+        <View style={isMe ? styles.meCardWrap : styles.otherCardWrap}>
+          <View style={[styles.msgBubble, isMe ? styles.msgBubbleMe : styles.msgBubbleOther, styles.richCard, { backgroundColor: isMe ? 'rgba(255,255,255,0.16)' : (isDarkMode ? 'rgba(15, 23, 42, 0.75)' : '#ffffff') }]}> 
+            <View style={styles.richCardHeader}>
+              <BarChart3 size={14} color={isMe ? '#fff' : '#f59e0b'} />
+              <Text style={[styles.richCardTitle, { color: isMe ? '#fff' : theme.textPrimary }]}>Bình chọn</Text>
+            </View>
+            <Text style={[styles.richCardPrimaryText, { color: isMe ? '#fff' : theme.textPrimary }]}>{title}</Text>
+            {options.map((option, index) => {
+              const selected = pollSelections[msg.id] === option;
+              return (
+                <Pressable
+                  key={`${msg.id}-${index}`}
+                  style={[styles.pollOptionBtn, { backgroundColor: selected ? (isMe ? 'rgba(255,255,255,0.22)' : 'rgba(59, 130, 246, 0.12)') : (isMe ? 'rgba(255,255,255,0.1)' : 'rgba(148, 163, 184, 0.08)') }]}
+                  onPress={() => handleVotePoll(msg.id, option)}
+                >
+                  <Text style={[styles.richCardSecondaryText, { color: isMe ? '#fff' : theme.textSecondary }]}>{option}</Text>
+                  {selected ? <Check size={12} color={isMe ? '#fff' : '#3b82f6'} /> : null}
+                </Pressable>
+              );
+            })}
+          </View>
+          <Text style={[isMe ? styles.msgTimeTextMe : styles.msgTimeTextOther, { color: theme.textMuted }]}>{msgTime}</Text>
+        </View>
+      );
+    }
+
+    if (msg.type === 'ai') {
+      const suggestion = msg.payload?.suggestion || 'AI đang đề xuất lịch trình phù hợp.';
+      return (
+        <View style={isMe ? styles.meCardWrap : styles.otherCardWrap}>
+          <View style={[styles.msgBubble, isMe ? styles.msgBubbleMe : styles.msgBubbleOther, styles.richCard, { backgroundColor: isMe ? 'rgba(255,255,255,0.16)' : (isDarkMode ? 'rgba(15, 23, 42, 0.75)' : '#ffffff') }]}> 
+            <View style={styles.richCardHeader}>
+              <Bot size={14} color={isMe ? '#fff' : '#8b5cf6'} />
+              <Text style={[styles.richCardTitle, { color: isMe ? '#fff' : theme.textPrimary }]}>Trợ lý AI</Text>
+            </View>
+            <Text style={[styles.richCardPrimaryText, { color: isMe ? '#fff' : theme.textPrimary }]}>{msg.payload?.prompt || 'Gợi ý cho chuyến đi'}</Text>
+            <Text style={[styles.richCardSecondaryText, { color: isMe ? 'rgba(255,255,255,0.9)' : theme.textSecondary }]}>{suggestion}</Text>
+          </View>
+          <Text style={[isMe ? styles.msgTimeTextMe : styles.msgTimeTextOther, { color: theme.textMuted }]}>{msgTime}</Text>
+        </View>
+      );
+    }
+
+    if (msg.type === 'itinerary') {
+      const title = msg.payload?.title || 'Lịch trình';
+      const days = msg.payload?.days || 1;
+      const activities = msg.payload?.activities || [];
+      return (
+        <View style={isMe ? styles.meCardWrap : styles.otherCardWrap}>
+          <View style={[styles.msgBubble, isMe ? styles.msgBubbleMe : styles.msgBubbleOther, styles.richCard, { backgroundColor: isMe ? 'rgba(255,255,255,0.16)' : (isDarkMode ? 'rgba(15, 23, 42, 0.75)' : '#ffffff') }]}> 
+            <View style={styles.richCardHeader}>
+              <MapPin size={14} color={isMe ? '#fff' : '#ec4899'} />
+              <Text style={[styles.richCardTitle, { color: isMe ? '#fff' : theme.textPrimary }]}>Lịch trình {days} ngày</Text>
+            </View>
+            <Text style={[styles.richCardPrimaryText, { color: isMe ? '#fff' : theme.textPrimary }]}>{title}</Text>
+            {activities.length > 0 && (
+              <View>
+                {activities.slice(0, 3).map((activity, index) => (
+                  <Text key={`${msg.id}-${index}`} style={[styles.richCardSecondaryText, { color: isMe ? 'rgba(255,255,255,0.85)' : theme.textSecondary, marginTop: 6 }]}>
+                    • {activity?.description || activity}
+                  </Text>
+                ))}
+                {activities.length > 3 && (
+                  <Text style={[styles.richCardSecondaryText, { color: isMe ? 'rgba(255,255,255,0.7)' : theme.textMuted, marginTop: 6 }]}>
+                    + {activities.length - 3} hoạt động khác
+                  </Text>
+                )}
+              </View>
+            )}
+          </View>
+          <Text style={[isMe ? styles.msgTimeTextMe : styles.msgTimeTextOther, { color: theme.textMuted }]}>{msgTime}</Text>
+        </View>
+      );
+    }
+
+    return (
+      <View style={isMe ? styles.meTextWrap : null}>
+        <LinearGradient
+          colors={isMe ? ['#06b6d4', '#3b82f6'] : ['transparent', 'transparent']}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[styles.msgBubble, isMe ? styles.msgBubbleMe : styles.msgBubbleOther, !isMe ? { backgroundColor: isDarkMode ? 'rgba(30, 41, 59, 0.5)' : '#ffffff', borderColor: theme.border, borderLeftWidth: 3.5, borderLeftColor: '#3b82f6' } : null]}
+        >
+          <Text style={isMe ? styles.msgTextMe : [styles.msgTextContent, { color: theme.textPrimary }]}>{msg.text}</Text>
+        </LinearGradient>
+        <Text style={[isMe ? styles.msgTimeTextMe : styles.msgTimeTextOther, { color: theme.textMuted }]}>{msgTime}</Text>
+      </View>
+    );
   };
 
   return (
@@ -307,13 +1334,28 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
           </Pressable>
 
           {/* Groups List */}
+          {groupsError ? (
+            <View style={[styles.errorBanner, { backgroundColor: isDarkMode ? 'rgba(248, 113, 113, 0.15)' : 'rgba(254, 226, 226, 0.9)', borderColor: isDarkMode ? '#fca5a5' : '#fecaca' }]}>
+              <Text style={[styles.errorText, { color: isDarkMode ? '#fee2e2' : '#b91c1c' }]}>
+                {groupsError}
+              </Text>
+            </View>
+          ) : null}
+
           {groups.map((group) => (
             <Pressable
               key={group.id}
               style={[styles.groupCard, { backgroundColor: theme.cardGlass, borderColor: theme.border }]}
               onPress={() => handleOpenChat(group)}
             >
-              <Image source={{ uri: group.image }} style={styles.groupCoverImage} />
+              <Pressable
+                onPress={(event) => {
+                  event.stopPropagation();
+                  handleOpenChat(group);
+                }}
+              >
+                <Image source={{ uri: group.image }} style={styles.groupCoverImage} />
+              </Pressable>
               <View style={styles.groupCardInfo}>
                 <View style={styles.groupTitleRow}>
                   <Text numberOfLines={1} style={[styles.groupCardName, { color: theme.textPrimary }]}>{group.name}</Text>
@@ -347,6 +1389,12 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
                 <Text numberOfLines={1} style={[styles.groupCardLastMsg, { color: theme.textSecondary }]}>
                   {group.lastMessage}
                 </Text>
+                <Pressable
+                  style={[styles.groupActionBtn, { backgroundColor: isGroupMember(group) ? '#10b981' : '#3b82f6' }]}
+                  onPress={() => isGroupMember(group) ? handleOpenChat(group) : handleJoinGroupDirect(group)}
+                >
+                  <Text style={styles.groupActionText}>{isGroupMember(group) ? 'Vào chat' : 'Tham gia'}</Text>
+                </Pressable>
               </View>
             </Pressable>
           ))}
@@ -389,8 +1437,12 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
               </View>
 
               {/* Group Tag Input */}
+              {groupError ? (
+                <Text style={[styles.errorText, { color: '#dc2626', marginBottom: 8 }]}>{groupError}</Text>
+              ) : null}
               <Text style={[styles.inputLabel, { color: theme.textPrimary, marginTop: 16 }]}>Mục tiêu / Chủ đề</Text>
               <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 6 }]}>
+
                 <Sparkles size={18} color="#f59e0b" />
                 <TextInput
                   placeholder="e.g. Săn mây / Phượt / Đi chung xe..."
@@ -440,20 +1492,63 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
                   <Image source={{ uri: selectedGroup.image }} style={styles.chatHeaderAvatar} />
                   <View style={styles.statusActiveDot} />
                 </View>
-                <View style={{ flex: 1, marginLeft: 12 }}>
+                <Pressable
+                  style={{ flex: 1, marginLeft: 12 }}
+                  onPress={() => {
+                    if (isCurrentGroupCreator) {
+                      setShowMemberManagement((prev) => !prev);
+                    }
+                  }}
+                >
                   <Text numberOfLines={1} style={[styles.chatHeaderName, { color: theme.textPrimary }]}>{selectedGroup.name}</Text>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 2 }}>
                     <Text style={styles.chatHeaderMembers}>{selectedGroup.members} thành viên</Text>
                     <Text style={[styles.chatHeaderStatus, { color: '#10b981' }]}>• Đang hoạt động</Text>
                   </View>
-                </View>
-                <Pressable 
-                  style={[styles.chatInfoBtn, { backgroundColor: theme.searchBg }]} 
-                  onPress={() => Alert.alert('Thông tin nhóm', `${selectedGroup.name}\nChủ đề: ${selectedGroup.tag}\nThành viên: ${selectedGroup.members}\n\nNhóm cộng đồng Vivu360 là nơi kết nối các phượt thủ và du khách chia sẻ kinh nghiệm du lịch ảo và thực tế.`)}
-                >
-                  <Info size={16} color={theme.textSecondary} />
                 </Pressable>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <Pressable 
+                    style={[styles.chatInfoBtn, { backgroundColor: theme.searchBg }]} 
+                    onPress={() => Alert.alert('Thông tin nhóm', `${selectedGroup.name}\nChủ đề: ${selectedGroup.tag}\nThành viên: ${selectedGroup.members}\n\nNhóm cộng đồng Vivu360 là nơi kết nối các phượt thủ và du khách chia sẻ kinh nghiệm du lịch ảo và thực tế.`)}
+                  >
+                    <Info size={16} color={theme.textSecondary} />
+                  </Pressable>
+                </View>
               </View>
+
+              {selectedGroup && isCurrentGroupCreator && showMemberManagement ? (
+                <View style={[styles.memberManagerCard, { backgroundColor: theme.cardGlass, borderColor: theme.border }]}> 
+                  <Text style={[styles.memberManagerTitle, { color: theme.textPrimary }]}>Quản lý thành viên</Text>
+                  <TextInput
+                    placeholder='Nhập ID thành viên để thêm'
+                    placeholderTextColor={theme.textMuted}
+                    value={memberInput}
+                    onChangeText={setMemberInput}
+                    style={[styles.memberInputField, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, color: theme.textPrimary }]}
+                  />
+                  {memberActionError ? <Text style={[styles.memberFeedbackText, { color: '#dc2626' }]}>{memberActionError}</Text> : null}
+                  {memberActionSuccess ? <Text style={[styles.memberFeedbackText, { color: '#22c55e' }]}>{memberActionSuccess}</Text> : null}
+                  <Pressable style={[styles.memberActionBtn, { backgroundColor: '#3b82f6' }]} onPress={handleAddMember}>
+                    <Text style={styles.memberActionBtnText}>Thêm thành viên</Text>
+                  </Pressable>
+                  <View style={styles.memberListHeader}>
+                    <Text style={[styles.memberListTitle, { color: theme.textPrimary }]}>Danh sách thành viên</Text>
+                    <Text style={[styles.memberListCount, { color: theme.textSecondary }]}>{selectedGroup.memberList?.length || 0} người</Text>
+                  </View>
+                  {(selectedGroup.memberList || []).map((member, idx) => (
+                    <View key={`${normalizeMemberId(member) || idx}`} style={[styles.memberItem, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder }]}> 
+                      <Text style={[styles.memberItemText, { color: theme.textPrimary }]}>{getMemberLabel(member)}</Text>
+                      {normalizeMemberId(member) !== currentUserId ? (
+                        <Pressable style={styles.removeMemberBtn} onPress={() => handleRemoveMember(member)}>
+                          <Text style={styles.removeMemberText}>Xóa</Text>
+                        </Pressable>
+                      ) : (
+                        <Text style={[styles.memberSelfTag, { color: theme.textSecondary }]}>Bạn</Text>
+                      )}
+                    </View>
+                  ))}
+                </View>
+              ) : null}
 
               {/* Message Stream */}
               <ScrollView 
@@ -467,28 +1562,17 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
                   </Text>
                 </View>
 
+                {renderSharedResources()}
+
                 {/* Render Group messages */}
                 {selectedGroup.messages && selectedGroup.messages.map((msg) => {
-                  const isMe = msg.user === currentUser.name;
+                  const isMe = msg.user === currentUserName;
                   const msgTime = getFormattedMsgTime(msg.id);
                   return (
                     <View key={msg.id} style={[styles.msgWrapper, isMe ? styles.msgWrapperMe : null]}>
                       {isMe ? (
                         <View style={{ alignItems: 'flex-end' }}>
-                          <LinearGradient
-                            colors={['#06b6d4', '#3b82f6']}
-                            start={{ x: 0, y: 0 }}
-                            end={{ x: 1, y: 1 }}
-                            style={[styles.msgBubble, styles.msgBubbleMe]}
-                          >
-                            <Text style={styles.msgTextMe}>
-                              {msg.text}
-                            </Text>
-                          </LinearGradient>
-                          <View style={styles.msgMetaMe}>
-                            <Text style={[styles.msgTimeTextMe, { color: theme.textMuted }]}>{msgTime}</Text>
-                            <CheckCheck size={11} color="#06b6d4" />
-                          </View>
+                          {renderMessageContent(msg, isMe, msgTime)}
                         </View>
                       ) : (
                         <View style={styles.otherMsgRow}>
@@ -518,27 +1602,7 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
                                 );
                               })()}
                             </View>
-                            
-                            {(() => {
-                              const rank = getUserRankColors(msg.user);
-                              return (
-                                <View style={[
-                                  styles.msgBubble, 
-                                  styles.msgBubbleOther, 
-                                  { 
-                                    backgroundColor: isDarkMode ? 'rgba(30, 41, 59, 0.5)' : '#ffffff', 
-                                    borderColor: theme.border,
-                                    borderLeftWidth: 3.5,
-                                    borderLeftColor: rank.colors[0]
-                                  }
-                                ]}>
-                                  <Text style={[styles.msgTextContent, { color: theme.textPrimary }]}>
-                                    {msg.text}
-                                  </Text>
-                                </View>
-                              );
-                            })()}
-                            <Text style={[styles.msgTimeTextOther, { color: theme.textMuted }]}>{msgTime}</Text>
+                            {renderMessageContent(msg, isMe, msgTime)}
                           </View>
                         </View>
                       )}
@@ -572,6 +1636,29 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
                     </Pressable>
                   ))}
                 </ScrollView>
+              </View>
+
+              <View style={[styles.chatActionRow, { backgroundColor: isDarkMode ? 'rgba(15, 23, 42, 0.95)' : 'rgba(255,255,255,0.95)' }]}> 
+                <Pressable style={[styles.actionChip, { backgroundColor: theme.searchBg }]} onPress={() => openComposer('location')}>
+                  <MapPin size={14} color="#3b82f6" />
+                  <Text style={[styles.actionChipText, { color: theme.textSecondary }]}>Địa điểm</Text>
+                </Pressable>
+                <Pressable style={[styles.actionChip, { backgroundColor: theme.searchBg }]} onPress={() => openComposer('checklist')}>
+                  <ListChecks size={14} color="#10b981" />
+                  <Text style={[styles.actionChipText, { color: theme.textSecondary }]}>Checklist</Text>
+                </Pressable>
+                <Pressable style={[styles.actionChip, { backgroundColor: theme.searchBg }]} onPress={() => openComposer('poll')}>
+                  <BarChart3 size={14} color="#f59e0b" />
+                  <Text style={[styles.actionChipText, { color: theme.textSecondary }]}>Bình chọn</Text>
+                </Pressable>
+                <Pressable style={[styles.actionChip, { backgroundColor: theme.searchBg }]} onPress={() => openComposer('itinerary')}>
+                  <MapPin size={14} color="#ec4899" />
+                  <Text style={[styles.actionChipText, { color: theme.textSecondary }]}>Lịch trình</Text>
+                </Pressable>
+                <Pressable style={[styles.actionChip, { backgroundColor: theme.searchBg }]} onPress={() => openComposer('ai')}>
+                  <Bot size={14} color="#8b5cf6" />
+                  <Text style={[styles.actionChipText, { color: theme.textSecondary }]}>AI</Text>
+                </Pressable>
               </View>
 
               {/* Input message container */}
@@ -615,6 +1702,195 @@ export function ChatScreen({ isDarkMode, theme, currentUser, onNavigateToTab, pr
                   </Pressable>
                 </View>
               </View>
+
+              <Modal
+                animationType="slide"
+                transparent={true}
+                visible={composerModalVisible}
+                onRequestClose={() => {
+                  setComposerModalVisible(false);
+                  setComposerMode(null);
+                  resetComposerForm();
+                }}
+              >
+                <View style={styles.modalBackdrop}>
+                  <View style={[styles.modalCard, { backgroundColor: theme.cardGlass, borderColor: theme.border, height: composerMode === 'checklist' ? 520 : composerMode === 'poll' ? 540 : composerMode === 'itinerary' ? 560 : 420 }]}> 
+                    <View style={[styles.modalHeader, { borderBottomColor: theme.border }]}> 
+                      <Text style={[styles.modalHeaderTitle, { color: theme.textPrimary }]}> 
+                        {composerMode === 'location' ? 'Chia sẻ địa điểm' : composerMode === 'checklist' ? 'Tạo checklist' : composerMode === 'poll' ? 'Tạo bình chọn' : composerMode === 'itinerary' ? 'Tạo lịch trình' : 'Trợ lý AI'}
+                      </Text>
+                      <Pressable style={styles.closeModalBtn} onPress={() => { setComposerModalVisible(false); setComposerMode(null); resetComposerForm(); }}>
+                        <X size={20} color={theme.textPrimary} />
+                      </Pressable>
+                    </View>
+
+                    <View style={{ flex: 1, padding: 16 }}>
+                      {composerMode === 'location' ? (
+                        <>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Tên địa điểm</Text>
+                          <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 6 }]}> 
+                            <MapPin size={16} color="#3b82f6" />
+                            <TextInput
+                              placeholder="Ví dụ: Bãi biển An Bàng"
+                              placeholderTextColor={theme.textMuted}
+                              value={composerForm.location}
+                              onChangeText={(value) => updateComposerField('location', value)}
+                              style={[styles.formTextInput, { color: theme.textPrimary }]}
+                            />
+                          </View>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary, marginTop: 14 }]}>Ghi chú</Text>
+                          <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 6, height: 90, alignItems: 'flex-start', paddingVertical: 10 }]}> 
+                            <TextInput
+                              placeholder="Mô tả điểm đến, thời gian, lưu ý..."
+                              placeholderTextColor={theme.textMuted}
+                              value={composerForm.detail}
+                              multiline
+                              onChangeText={(value) => updateComposerField('detail', value)}
+                              style={[styles.formTextInput, { color: theme.textPrimary, height: 60, textAlignVertical: 'top' }]}
+                            />
+                          </View>
+                        </>
+                      ) : null}
+
+                      {composerMode === 'checklist' ? (
+                        <>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Danh sách việc cần làm</Text>
+                          {composerForm.checklist.map((item, index) => (
+                            <View key={index} style={[styles.composerInlineRow, { marginTop: index === 0 ? 8 : 10 }]}> 
+                              <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, flex: 1, marginTop: 0 }]}> 
+                                <ListChecks size={16} color="#10b981" />
+                                <TextInput
+                                  placeholder={`Việc ${index + 1}`}
+                                  placeholderTextColor={theme.textMuted}
+                                  value={item}
+                                  onChangeText={(value) => updateChecklistItem(index, value)}
+                                  style={[styles.formTextInput, { color: theme.textPrimary }]}
+                                />
+                              </View>
+                              {composerForm.checklist.length > 1 ? (
+                                <Pressable style={styles.smallGhostBtn} onPress={() => removeChecklistItem(index)}>
+                                  <X size={14} color={theme.textSecondary} />
+                                </Pressable>
+                              ) : null}
+                            </View>
+                          ))}
+                          <Pressable style={styles.smallActionBtn} onPress={addChecklistItem}>
+                            <Plus size={14} color="#fff" />
+                            <Text style={styles.smallActionText}>Thêm việc</Text>
+                          </Pressable>
+                        </>
+                      ) : null}
+
+                      {composerMode === 'poll' ? (
+                        <>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Tiêu đề bình chọn</Text>
+                          <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 6 }]}> 
+                            <BarChart3 size={16} color="#f59e0b" />
+                            <TextInput
+                              placeholder="Ví dụ: Chọn địa điểm dừng chân"
+                              placeholderTextColor={theme.textMuted}
+                              value={composerForm.pollTitle}
+                              onChangeText={(value) => updateComposerField('pollTitle', value)}
+                              style={[styles.formTextInput, { color: theme.textPrimary }]}
+                            />
+                          </View>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary, marginTop: 14 }]}>Các lựa chọn</Text>
+                          {composerForm.pollOptions.map((option, index) => (
+                            <View key={index} style={[styles.composerInlineRow, { marginTop: index === 0 ? 8 : 10 }]}> 
+                              <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, flex: 1, marginTop: 0 }]}> 
+                                <TextInput
+                                  placeholder={`Lựa chọn ${index + 1}`}
+                                  placeholderTextColor={theme.textMuted}
+                                  value={option}
+                                  onChangeText={(value) => updatePollOption(index, value)}
+                                  style={[styles.formTextInput, { color: theme.textPrimary }]}
+                                />
+                              </View>
+                            </View>
+                          ))}
+                          <Pressable style={styles.smallActionBtn} onPress={addPollOption}>
+                            <Plus size={14} color="#fff" />
+                            <Text style={styles.smallActionText}>Thêm lựa chọn</Text>
+                          </Pressable>
+                        </>
+                      ) : null}
+
+                      {composerMode === 'itinerary' ? (
+                        <>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Tiêu đề lịch trình</Text>
+                          <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 6 }]}> 
+                            <MapPin size={16} color="#ec4899" />
+                            <TextInput
+                              placeholder="Ví dụ: Hành trình miền Tây 3 ngày"
+                              placeholderTextColor={theme.textMuted}
+                              value={composerForm.itineraryTitle}
+                              onChangeText={(value) => updateComposerField('itineraryTitle', value)}
+                              style={[styles.formTextInput, { color: theme.textPrimary }]}
+                            />
+                          </View>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary, marginTop: 12 }]}>Số ngày</Text>
+                          <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 6 }]}> 
+                            <TextInput
+                              placeholder="1"
+                              placeholderTextColor={theme.textMuted}
+                              value={composerForm.itineraryDays.toString()}
+                              onChangeText={(value) => updateComposerField('itineraryDays', value)}
+                              keyboardType="number-pad"
+                              style={[styles.formTextInput, { color: theme.textPrimary }]}
+                            />
+                          </View>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary, marginTop: 12 }]}>Hoạt động</Text>
+                          {composerForm.itineraryActivities.map((activity, index) => (
+                            <View key={index} style={[styles.composerInlineRow, { marginTop: index === 0 ? 8 : 10 }]}> 
+                              <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, flex: 1, marginTop: 0 }]}> 
+                                <TextInput
+                                  placeholder={`Hoạt động ${index + 1}`}
+                                  placeholderTextColor={theme.textMuted}
+                                  value={activity}
+                                  onChangeText={(value) => updateItineraryActivity(index, value)}
+                                  style={[styles.formTextInput, { color: theme.textPrimary }]}
+                                />
+                              </View>
+                              <Pressable style={[styles.removeItemBtn, { marginLeft: 8 }]} onPress={() => removeItineraryActivity(index)}>
+                                <X size={14} color="#fff" />
+                              </Pressable>
+                            </View>
+                          ))}
+                          <Pressable style={styles.smallActionBtn} onPress={addItineraryActivity}>
+                            <Plus size={14} color="#fff" />
+                            <Text style={styles.smallActionText}>Thêm hoạt động</Text>
+                          </Pressable>
+                        </>
+                      ) : null}
+
+                      {composerMode === 'ai' ? (
+                        <>
+                          <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Câu hỏi cho trợ lý AI</Text>
+                          <View style={[styles.formInputGroup, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 6, height: 110, alignItems: 'flex-start', paddingVertical: 10 }]}> 
+                            <TextInput
+                              placeholder="Ví dụ: Gợi ý 2 địa điểm đẹp và phù hợp cho nhóm 6 người"
+                              placeholderTextColor={theme.textMuted}
+                              value={composerForm.aiPrompt}
+                              multiline
+                              onChangeText={(value) => updateComposerField('aiPrompt', value)}
+                              style={[styles.formTextInput, { color: theme.textPrimary, height: 80, textAlignVertical: 'top' }]}
+                            />
+                          </View>
+                        </>
+                      ) : null}
+                    </View>
+
+                    <View style={[styles.modalFooter, { borderTopColor: theme.border }]}> 
+                      <Pressable style={styles.modalSubmitBtn} onPress={handleSubmitComposer}>
+                        <LinearGradient colors={['#06b6d4', '#3b82f6']} style={styles.modalSubmitGradient}>
+                          <Send size={14} color="#fff" />
+                          <Text style={styles.modalSubmitText}>Gửi</Text>
+                        </LinearGradient>
+                      </Pressable>
+                    </View>
+                  </View>
+                </View>
+              </Modal>
             </LinearGradient>
           </View>
         </Modal>
@@ -689,6 +1965,102 @@ const styles = StyleSheet.create({
   groupMembersText: { fontSize: 9.5, fontWeight: '800' },
   groupCardTag: { fontSize: 10, color: '#3b82f6', fontWeight: '800', marginTop: 3 },
   groupCardLastMsg: { fontSize: 11.5, fontWeight: '500', marginTop: 6, opacity: 0.8 },
+  groupActionBtn: {
+    marginTop: 10,
+    alignSelf: 'flex-start',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+  },
+  groupActionText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  memberManagerCard: {
+    marginHorizontal: 16,
+    marginVertical: 16,
+    borderWidth: 1,
+    borderRadius: 20,
+    padding: 16,
+  },
+  memberManagerTitle: {
+    fontSize: 14,
+    fontWeight: '900',
+    marginBottom: 12,
+  },
+  memberInputField: {
+    height: 42,
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    marginBottom: 10,
+  },
+  memberActionBtn: {
+    borderRadius: 14,
+    paddingVertical: 10,
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  memberActionBtnText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  memberFeedbackText: {
+    fontSize: 12,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  memberListHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  memberListTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  memberListCount: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  memberItem: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 10,
+  },
+  memberItemText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  removeMemberBtn: {
+    backgroundColor: '#ef4444',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  removeMemberText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  memberSelfTag: {
+    fontSize: 12,
+    fontWeight: '700',
+    opacity: 0.7,
+  },
+  memberNote: {
+    fontSize: 12,
+    fontWeight: '500',
+    lineHeight: 18,
+  },
 
   // Modal styles
   modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
@@ -876,11 +2248,140 @@ const styles = StyleSheet.create({
   },
   msgTextContent: { fontSize: 13, fontWeight: '600', lineHeight: 18 },
   msgTimeTextOther: { fontSize: 9.5, fontWeight: '600', marginTop: 4, marginLeft: 4 },
+  meTextWrap: { alignItems: 'flex-end' },
+  meCardWrap: { alignItems: 'flex-end' },
+  otherCardWrap: { alignItems: 'flex-start' },
+  richCard: {
+    minWidth: 220,
+    maxWidth: '100%',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 0.8,
+    borderRadius: 16,
+  },
+  richCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 6,
+  },
+  richCardTitle: {
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  richCardPrimaryText: {
+    fontSize: 13,
+    fontWeight: '800',
+    marginBottom: 4,
+  },
+  richCardSecondaryText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    lineHeight: 18,
+  },
+  resourceSection: {
+    borderWidth: 0.8,
+    borderRadius: 16,
+    padding: 12,
+    marginBottom: 12,
+    gap: 8,
+  },
+  resourceSectionTitle: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    marginBottom: 2,
+  },
+  resourceCard: {
+    borderWidth: 0.7,
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  resourceCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  resourceCardTitle: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    flex: 1,
+  },
+  resourceCardMeta: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    marginTop: 4,
+    lineHeight: 15,
+  },
+  checklistRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 4,
+  },
+  pollOptionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 6,
+  },
+  composerInlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  smallGhostBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(148, 163, 184, 0.15)',
+  },
+  smallActionBtn: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#3b82f6',
+  },
+  smallActionText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
 
   // Quick suggestions suggestions chips
   quickSuggestionsWrapper: {
     borderTopWidth: 1,
     paddingVertical: 8,
+  },
+  chatActionRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: 0.6,
+    borderBottomWidth: 0.6,
+  },
+  actionChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 99,
+  },
+  actionChipText: {
+    fontSize: 11,
+    fontWeight: '700',
   },
   suggestionsScrollContent: {
     paddingHorizontal: 16,
@@ -942,4 +2443,27 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   sendMsgGradient: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  joinLeaveBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    minWidth: 96,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  joinLeaveText: {
+    color: '#ffffff',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  errorBanner: {
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: 12,
+    marginBottom: 16,
+  },
+  errorText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
 });
