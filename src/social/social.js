@@ -3,7 +3,7 @@ import { View, Text, Image, Pressable, ScrollView, StyleSheet, TextInput, Modal,
 import { LinearGradient } from 'expo-linear-gradient';
 import { searchFriends } from '../services/userService';
 import { getFriendships, sendFriendRequest, acceptFriendRequest, rejectFriendRequest } from '../services/friendshipService';
-import { getFeed, createPost, togglePostLike, addPostComment } from '../services/postService';
+import { getFeed, createPost, togglePostLike, addPostComment, editPost, deletePost } from '../services/postService';
 import { getSocialNotifications, markSocialNotificationsRead } from '../services/socialNotificationService';
 import { getOrCreateDirectChat } from '../services/chatService';
 import {
@@ -35,7 +35,9 @@ import {
   Compass,
   Map,
   Ticket,
-  User
+  User,
+  Edit,
+  Trash2
 } from 'lucide-react-native';
 
 import { UserProfileModal } from './userProfile';
@@ -339,6 +341,8 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
   const [isSearchingFriends, setIsSearchingFriends] = useState(false);
   const [friendSearchError, setFriendSearchError] = useState('');
 
+  const [editingPost, setEditingPost] = useState(null);
+
   const relationFor = userId => friendships.find(item => item.users?.includes(userId));
 
   const handleFriendAction = async (action, targetId) => {
@@ -446,7 +450,10 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
 
   // Submit Post
   const handleSubmitPost = async () => {
-    if (!newContent.trim()) return;
+    if (!newContent.trim()) {
+      Alert.alert('Lỗi', 'Vui lòng nhập nội dung bài viết.');
+      return;
+    }
 
     const defaultImages = [
       'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=600&q=80',
@@ -456,16 +463,88 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
     const finalImg = newImgUrl.trim() || defaultImages[Math.floor(Math.random() * defaultImages.length)];
 
     try {
-      await createPost(ownerId, { content: newContent, category: newCategory, location: newLocation.trim() || 'Việt Nam', images: [finalImg] });
-      await refreshSocialData();
-      setNewTitle('');
-      setNewContent('');
-      setNewLocation('');
-      setNewImgUrl('');
-      setActiveView('feed');
+      if (editingPost) {
+        const updated = await editPost(ownerId, editingPost.id, {
+          title: newTitle,
+          content: newContent,
+          category: newCategory,
+          location: newLocation.trim() || 'Việt Nam',
+          images: [finalImg],
+        });
+
+        setPosts(prev =>
+          prev.map(p =>
+            p.id === editingPost.id ? { ...p, ...updated } : p
+          )
+        );
+
+        const updatedPost = { ...editingPost, ...updated };
+        
+        setEditingPost(null);
+        setNewTitle('');
+        setNewContent('');
+        setNewLocation('');
+        setNewImgUrl('');
+
+        setActiveView('feed');
+
+        setTimeout(() => {
+          setSelectedPost(updatedPost);
+          setCommentModalVisible(true);
+        }, 350);
+      } else {
+        await createPost(ownerId, { content: newContent, category: newCategory, location: newLocation.trim() || 'Việt Nam', images: [finalImg] });
+        await refreshSocialData();
+        setNewTitle('');
+        setNewContent('');
+        setNewLocation('');
+        setNewImgUrl('');
+        setActiveView('feed');
+      }
     } catch (error) {
       Alert.alert('Đăng bài', 'Không thể đăng bài. Vui lòng thử lại.');
     }
+  };
+
+  const handleEditPost = () => {
+    if (!selectedPost) return;
+
+    setCommentModalVisible(false);
+
+    setEditingPost(selectedPost);
+
+    setNewTitle(selectedPost.title || '');
+    setNewCategory(selectedPost.category || 'Thời sự');
+    setNewContent(selectedPost.content || '');
+    setNewLocation(selectedPost.location || '');
+    setNewImgUrl(selectedPost.image || '');
+
+    setActiveView('createPost');
+  };
+
+  const handleDeletePost = () => {
+    if (!selectedPost) return;
+
+    Alert.alert(
+      'Xóa bài viết',
+      'Bạn có chắc chắn muốn xóa bài viết này? Hành động này không thể hoàn tác.',
+      [
+        { text: 'Hủy', style: 'cancel' },
+        {
+          text: 'Xóa',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await deletePost(ownerId, selectedPost.id);
+              setPosts(prev => prev.filter(p => p.id !== selectedPost.id));
+              setCommentModalVisible(false);
+            } catch (error) {
+              Alert.alert('Lỗi', 'Không thể xóa bài viết. Vui lòng thử lại.');
+            }
+          }
+        }
+      ]
+    );
   };
 
   // Open User Profile view modal
@@ -691,7 +770,10 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
             {/* Quick Create Post Card */}
             <Pressable
               style={[styles.createPostTriggerCard, { backgroundColor: theme.card, borderColor: theme.border }]}
-              onPress={() => setActiveView('createPost')}
+              onPress={() => {
+                setEditingPost(null);   // đảm bảo không ở chế độ sửa
+                setActiveView('createPost')
+              }}
             >
               <View style={styles.triggerTopRow}>
                 <Image
@@ -877,6 +959,25 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
                     <Text style={[styles.postUserName, { color: theme.textPrimary }]}>{selectedPost.user?.name || selectedPost.source}</Text>
                     <Text style={{ fontSize: 10.5, color: theme.textMuted }}>{selectedPost.time} • Tác giả ký sự</Text>
                   </View>
+
+                  {selectedPost.authorId === ownerId && (
+                    <Pressable
+                      style={{ padding: 4 }}
+                      onPress={handleEditPost}
+                    >
+                      <Edit size={14} color={theme.textPrimary} />
+                    </Pressable>
+                  )}
+
+                  {selectedPost.authorId === ownerId && (
+                    <Pressable
+                      style={{ padding: 4 }}
+                      onPress={handleDeletePost}
+                    >
+                      <Trash2 size={18} color='red' />
+                    </Pressable>
+                  )}
+
                   <View style={styles.tripDetailCompanionGroup}>
                     {(selectedPost.companions || []).map((cAv, idx) => (
                       <Image key={idx} source={{ uri: cAv }} style={[styles.detailCompanionAvatarCircle, { marginLeft: idx > 0 ? -8 : 0 }]} />
@@ -1148,11 +1249,21 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
         ]}>
           {/* Navigation Header */}
           <View style={[styles.chatHeader, { backgroundColor: theme.card, borderBottomColor: theme.border, height: Platform.OS === 'android' ? 68 + (StatusBar.currentHeight || 24) : 88, paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 24) : 40, alignItems: 'center' }]}>
-            <Pressable style={styles.backChatBtn} onPress={() => setActiveView('feed')}>
+            <Pressable
+              style={styles.backChatBtn}
+              onPress={() => {
+                setActiveView('feed');
+                setEditingPost(null);
+                setNewTitle('');
+                setNewContent('');
+                setNewLocation('');
+                setNewImgUrl('');
+              }}
+            >
               <X size={20} color={theme.textPrimary} />
             </Pressable>
             <View style={{ flex: 1, marginLeft: 10 }}>
-              <Text style={[styles.chatHeaderName, { color: theme.textPrimary }]}>Tạo bài viết mới</Text>
+              <Text style={[styles.chatHeaderName, { color: theme.textPrimary }]}>{editingPost ? 'Sửa bài viết' : 'Tạo bài viết mới'}</Text>
               <Text style={{ fontSize: 10.5, color: theme.textMuted, fontWeight: '600' }}>Bảng tin du lịch Vivu360</Text>
             </View>
             <Pressable 
@@ -1167,7 +1278,7 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
               ]}
               onPress={handleSubmitPost}
             >
-              <Text style={{ color: '#fff', fontSize: 12.5, fontWeight: '800' }}>Đăng bài</Text>
+              <Text style={{ color: '#fff', fontSize: 12.5, fontWeight: '800' }}>{editingPost ? 'Cập nhật' : 'Đăng bài'}</Text>
             </Pressable>
           </View>
 
