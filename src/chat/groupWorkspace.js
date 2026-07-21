@@ -16,7 +16,6 @@ import {
   Linking,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
-import { loadAppData, saveAppData } from '../services/appDataService';
 import { searchFriends } from '../services/userService';
 import { addChatMembers, createChatGroup, getChatGroups, getChatMessages, getGroupNotifications, removeChatMember, renameChatGroup, sendChatMessage, updateChatGroupWorkspace } from '../services/chatService';
 import { fetchGoogleWeatherForecast } from '../services/googleWeatherService';
@@ -75,7 +74,7 @@ const QUICK_REPLIES = [
 const WORKSPACE_TABS = [
   { key: 'chat', label: 'Chat', Icon: MessageCircle },
   { key: 'planner', label: 'Lịch trình', Icon: CalendarDays },
-  { key: 'fund', label: 'Quỹ du lịch', Icon: Wallet },
+  { key: 'fund', label: 'Đồ dùng cần mang', Icon: Wallet },
 ];
 
 const TRAVEL_DESTINATIONS = [
@@ -603,6 +602,33 @@ const normalizeFund = (fund) => ({
   expenses: Array.isArray(fund?.expenses) ? fund.expenses : [],
 });
 
+const normalizePackingList = (packingList) => {
+  if (!Array.isArray(packingList)) return [];
+
+  return packingList
+    .map((item, index) => {
+      if (typeof item === 'string') {
+        const name = item.trim();
+        return name ? { id: `packing-${index}`, name, note: '', quantity: '', createdAt: new Date().toISOString() } : null;
+      }
+
+      if (item && typeof item === 'object') {
+        const name = typeof item.name === 'string' ? item.name.trim() : (typeof item.title === 'string' ? item.title.trim() : '');
+        if (!name) return null;
+        return {
+          id: item.id || `packing-${index}`,
+          name,
+          note: item.note || item.detail || '',
+          quantity: item.quantity || '',
+          createdAt: item.createdAt || new Date().toISOString(),
+        };
+      }
+
+      return null;
+    })
+    .filter(Boolean);
+};
+
 const normalizeItinerary = (itinerary, fallbackDestinationId) => {
   const startDate = itinerary?.startDate || getTodayIso();
   const fallbackEndDate = shiftIsoDate(startDate, 2);
@@ -672,6 +698,7 @@ const normalizeGroup = (group, currentUser, ownerId) => {
     deputyIds,
     itinerary: normalizeItinerary(group?.itinerary, fallbackDestination.id),
     fund: normalizeFund(group?.fund),
+    packingList: normalizePackingList(group?.packingList),
   };
 };
 
@@ -811,6 +838,7 @@ const normalizeApiGroup = (group, currentUser, ownerId) => normalizeGroup({
   messages: [],
   itinerary: group.itinerary,
   fund: group.fund,
+  packingList: group.packingList,
 }, currentUser, ownerId);
 
 const getMemberRole = (group, memberId) => {
@@ -943,27 +971,11 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
     let active = true;
 
     setIsLoadingGroups(true);
-    Promise.all([getChatGroups(ownerId), loadAppData(ownerId, 'chat').catch(() => null)])
-      .then(([apiGroups, saved]) => {
+    getChatGroups(ownerId)
+      .then((apiGroups) => {
         if (!active) return;
-
-        const savedMap = new Map(sanitizeGroups(saved?.groups).map(group => [String(group.id), group]));
-        setGroups((apiGroups || []).map(apiGroup => {
-          const remote = normalizeApiGroup(apiGroup, currentUser, ownerId);
-          const local = savedMap.get(String(remote.id));
-          return local
-            ? normalizeGroup(
-              {
-                ...local,
-                ...remote,
-                itinerary: remote.itinerary ?? local.itinerary,
-                fund: remote.fund ?? local.fund,
-              },
-              currentUser,
-              ownerId
-            )
-            : remote;
-        }));
+        // MongoDB/API là nguồn dữ liệu chính. Mỗi lần mở lại app sẽ tải lại workspace từ server.
+        setGroups((apiGroups || []).map((apiGroup) => normalizeApiGroup(apiGroup, currentUser, ownerId)));
       })
       .catch((error) => {
         console.warn('Không thể tải nhóm chat:', error.message);
@@ -1020,18 +1032,6 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
     const timer = setInterval(loadMessages, 3000);
     return () => { active = false; clearInterval(timer); };
   }, [chatModalVisible, selectedGroupId, ownerId, currentUser?.name, currentUser?.avatar, selectedMemberIds]);
-
-  useEffect(() => {
-    if (!ownerId || groupsOwnerId !== ownerId) return undefined;
-
-    const timer = setTimeout(() => {
-      saveAppData(ownerId, 'chat', { groups }).catch((error) => {
-        console.warn('Không thể lưu nhóm chat:', error.message);
-      });
-    }, 500);
-
-    return () => clearTimeout(timer);
-  }, [ownerId, groupsOwnerId, groups]);
 
   useEffect(() => {
     if (!chatModalVisible || workspaceTab !== 'chat' || !messageStreamRef.current) return;
@@ -1133,6 +1133,7 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
         ...group,
         itinerary: nextGroupState?.itinerary ?? group.itinerary,
         fund: nextGroupState?.fund ?? group.fund,
+        packingList: nextGroupState?.packingList ?? group.packingList,
         lastMessage: latestEntry
           ? (isSystemChatEntry(latestEntry) ? latestEntry.text : `${latestEntry.user}: ${latestEntry.text}`)
           : group.lastMessage,
@@ -1159,11 +1160,21 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
 
     try {
       const avatar = GROUP_IMAGES[Math.floor(Math.random() * GROUP_IMAGES.length)];
-      const created = await createChatGroup({ name: newGroupName.trim(), avatar, ownerId });
+      const initialItinerary = { startDate, endDate, daysCount: 3, destinationId: matchedDestination.id };
+      const created = await createChatGroup({
+        name: newGroupName.trim(),
+        avatar,
+        ownerId,
+        itinerary: initialItinerary,
+        packingList: [],
+        fund: { goal: 0, contributions: [], expenses: [] },
+      });
       const newGroup = normalizeGroup({
         ...normalizeApiGroup({ ...created, memberProfiles: [creatorMember] }, currentUser, ownerId),
         tag: newGroupTag.trim() || 'Du lịch',
-        itinerary: { startDate, endDate, daysCount: 3, destinationId: matchedDestination.id },
+        itinerary: created.itinerary || initialItinerary,
+        packingList: created.packingList || [],
+        fund: created.fund || { goal: 0, contributions: [], expenses: [] },
       }, currentUser, ownerId);
       setGroups((prevGroups) => [newGroup, ...prevGroups]);
       setNewGroupName('');
@@ -1369,77 +1380,117 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
   const handleSaveFundGoal = async () => {
     if (!selectedGroup) return;
 
-    const goal = parseMoneyInput(fundGoalInput);
+    const itemName = fundGoalInput.trim();
+    if (!itemName) return;
+
+    const nextPackingList = [
+      ...normalizePackingList(selectedGroup.packingList),
+      {
+        id: Date.now(),
+        name: itemName,
+        note: fundContributionNote.trim(),
+        quantity: fundContributionInput.trim(),
+        createdAt: new Date().toISOString(),
+      },
+    ];
 
     try {
       const { group: updatedGroup, notification } = await updateChatGroupWorkspace(selectedGroup.id, ownerId, {
-        fundGoal: goal,
-        announcement: `${currentUserMember.name} \u0111\u00e3 c\u1eadp nh\u1eadt m\u1ee5c ti\u00eau qu\u1ef9 th\u00e0nh ${formatMoney(goal)}.`,
+        packingList: nextPackingList,
+        announcement: `${currentUserMember.name} đã thêm đồ dùng cần mang: ${itemName}.`,
       });
 
-      applyWorkspaceUpdate(selectedGroup.id, updatedGroup, notification);
-      setFundGoalInput(String(goal));
-      Alert.alert('\u0110\u00e3 l\u01b0u', 'M\u1ee5c ti\u00eau qu\u1ef9 chuy\u1ebfn \u0111i \u0111\u00e3 \u0111\u01b0\u1ee3c c\u1eadp nh\u1eadt.');
+      applyWorkspaceUpdate(
+        selectedGroup.id,
+        {
+          ...updatedGroup,
+          packingList: updatedGroup?.packingList ?? nextPackingList,
+        },
+        notification
+      );
+      setFundGoalInput('');
+      setFundContributionInput('');
+      setFundContributionNote('');
+      Alert.alert('Đã lưu', 'Đồ dùng đã được lưu lên MongoDB cho nhóm.');
     } catch (error) {
-      Alert.alert('Kh\u00f4ng th\u1ec3 c\u1eadp nh\u1eadt qu\u1ef9', error.response?.data?.message || 'Vui l\u00f2ng th\u1eed l\u1ea1i.');
+      Alert.alert('Không thể lưu đồ dùng', error.response?.data?.message || 'Vui lòng thử lại.');
     }
   };
 
   const handleAddContribution = async () => {
     if (!selectedGroup) return;
 
-    const amount = parseMoneyInput(fundContributionInput);
-    if (!amount) return;
+    const itemName = fundContributionInput.trim();
+    if (!itemName) return;
 
-    const contributor = selectedGroup.membersList.find((member) => member.id === selectedFundMemberId) || currentUserMember;
-    const contribution = {
-      id: Date.now(),
-      memberId: contributor.id,
-      memberName: contributor.name,
-      amount,
-      note: fundContributionNote.trim() || '\u0110\u00f3ng g\u00f3p qu\u1ef9',
-      createdAt: new Date().toISOString(),
-    };
+    const nextPackingList = [
+      ...normalizePackingList(selectedGroup.packingList),
+      {
+        id: Date.now(),
+        name: itemName,
+        note: fundContributionNote.trim(),
+        quantity: '',
+        createdAt: new Date().toISOString(),
+      },
+    ];
 
     try {
       const { group: updatedGroup, notification } = await updateChatGroupWorkspace(selectedGroup.id, ownerId, {
-        contribution,
-        announcement: `${contributor.name} \u0111\u00e3 \u0111\u00f3ng g\u00f3p ${formatMoney(amount)} v\u00e0o qu\u1ef9 nh\u00f3m.`,
+        packingList: nextPackingList,
+        announcement: `${currentUserMember.name} đã thêm ${itemName} vào danh sách đồ mang theo.`,
       });
 
-      applyWorkspaceUpdate(selectedGroup.id, updatedGroup, notification);
+      applyWorkspaceUpdate(
+        selectedGroup.id,
+        {
+          ...updatedGroup,
+          packingList: updatedGroup?.packingList ?? nextPackingList,
+        },
+        notification
+      );
       setFundContributionInput('');
       setFundContributionNote('');
     } catch (error) {
-      Alert.alert('Kh\u00f4ng th\u1ec3 th\u00eam \u0111\u00f3ng g\u00f3p', error.response?.data?.message || 'Vui l\u00f2ng th\u1eed l\u1ea1i.');
+      Alert.alert('Không thể thêm đồ dùng', error.response?.data?.message || 'Vui lòng thử lại.');
     }
   };
 
   const handleAddExpense = async () => {
     if (!selectedGroup) return;
 
-    const amount = parseMoneyInput(fundExpenseInput);
-    const expenseTitle = fundExpenseTitle.trim();
-    if (!amount || !expenseTitle) return;
+    const itemName = fundExpenseTitle.trim();
+    const quantity = fundExpenseInput.trim();
+    if (!itemName) return;
 
-    const expense = {
-      id: Date.now(),
-      title: expenseTitle,
-      amount,
-      createdAt: new Date().toISOString(),
-    };
+    const nextPackingList = [
+      ...normalizePackingList(selectedGroup.packingList),
+      {
+        id: Date.now(),
+        name: itemName,
+        note: quantity || '',
+        quantity: quantity || '',
+        createdAt: new Date().toISOString(),
+      },
+    ];
 
     try {
       const { group: updatedGroup, notification } = await updateChatGroupWorkspace(selectedGroup.id, ownerId, {
-        expense,
-        announcement: `${currentUserMember.name} v\u1eeba th\u00eam kho\u1ea3n chi ${expenseTitle} ${formatMoney(amount)}.`,
+        packingList: nextPackingList,
+        announcement: `${currentUserMember.name} vừa lưu ${itemName} vào danh sách đồ mang theo.`,
       });
 
-      applyWorkspaceUpdate(selectedGroup.id, updatedGroup, notification);
+      applyWorkspaceUpdate(
+        selectedGroup.id,
+        {
+          ...updatedGroup,
+          packingList: updatedGroup?.packingList ?? nextPackingList,
+        },
+        notification
+      );
       setFundExpenseTitle('');
       setFundExpenseInput('');
     } catch (error) {
-      Alert.alert('Kh\u00f4ng th\u1ec3 th\u00eam kho\u1ea3n chi', error.response?.data?.message || 'Vui l\u00f2ng th\u1eed l\u1ea1i.');
+      Alert.alert('Không thể lưu đồ dùng', error.response?.data?.message || 'Vui lòng thử lại.');
     }
   };
 
@@ -2007,41 +2058,30 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
               ) : (
                 <ScrollView style={styles.workspaceScroll} contentContainerStyle={{ padding: 16, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
                   <View style={styles.metricsRow}>
-                    <MetricCard title="Mục tiêu quỹ" value={formatMoney(fundTotals.goal)} subtitle="Ngân sách chung" icon={<Wallet size={16} color="#3b82f6" />} theme={theme} isDarkMode={isDarkMode} />
-                    <MetricCard title="Số dư hiện tại" value={formatMoney(fundTotals.balance)} subtitle={`Còn thiếu ${formatMoney(fundTotals.remaining)}`} icon={<Coins size={16} color="#10b981" />} theme={theme} isDarkMode={isDarkMode} />
+                    <MetricCard title="Tổng đồ dùng" value={String(selectedGroup.packingList.length)} subtitle="Đã lưu trên MongoDB" icon={<Wallet size={16} color="#3b82f6" />} theme={theme} isDarkMode={isDarkMode} />
+                    <MetricCard title="Trạng thái" value={selectedGroup.packingList.length ? 'Đã đồng bộ' : 'Chưa có'} subtitle="Trong nhóm" icon={<Coins size={16} color="#10b981" />} theme={theme} isDarkMode={isDarkMode} />
                   </View>
 
                   <View style={[styles.workspaceCard, { backgroundColor: theme.cardGlass, borderColor: theme.border }]}>
-                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Tiến độ quỹ chuyến đi</Text>
-                    <View style={[styles.progressTrack, { backgroundColor: theme.searchBg }]}>
-                      <LinearGradient colors={['#06b6d4', '#3b82f6']} style={[styles.progressFill, { width: `${Math.max(fundTotals.progress * 100, fundTotals.balance > 0 ? 8 : 0)}%` }]} />
-                    </View>
-                    <Text style={[styles.workspaceSubtitle, { color: theme.textSecondary }]}>
-                      Tổng đóng góp {formatMoney(fundTotals.contributions)} · Chi ra {formatMoney(fundTotals.expenses)}
-                    </Text>
-                  </View>
-
-                  <View style={[styles.workspaceCard, { backgroundColor: theme.cardGlass, borderColor: theme.border }]}>
-                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Thiết lập mục tiêu quỹ</Text>
+                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Thêm đồ dùng cần mang theo</Text>
                     <View style={[styles.singleField, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 12 }]}>
-                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Mục tiêu (đ)</Text>
+                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Tên đồ dùng</Text>
                       <TextInput
                         value={fundGoalInput}
                         onChangeText={setFundGoalInput}
-                        keyboardType="numeric"
                         style={[styles.miniFieldInput, { color: theme.textPrimary }]}
-                        placeholder="15000000"
+                        placeholder="Ví dụ: Áo mưa, Giày thể thao, Mũ"
                         placeholderTextColor={theme.textMuted}
                       />
                     </View>
                     <Pressable style={[styles.secondaryActionBtn, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 12 }]} onPress={handleSaveFundGoal}>
                       <Wallet size={15} color="#3b82f6" />
-                      <Text style={[styles.secondaryActionText, { color: theme.textPrimary }]}>Lưu mục tiêu quỹ</Text>
+                      <Text style={[styles.secondaryActionText, { color: theme.textPrimary }]}>Thêm vào danh sách</Text>
                     </Pressable>
                   </View>
 
                   <View style={[styles.workspaceCard, { backgroundColor: theme.cardGlass, borderColor: theme.border }]}>
-                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Đóng góp quỹ</Text>
+                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Ghi chú đồ dùng cần mang</Text>
 
                     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginTop: 12 }}>
                       {selectedGroup.membersList.map((member) => {
@@ -2066,24 +2106,23 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
                     </ScrollView>
 
                     <View style={[styles.singleField, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 12 }]}>
-                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Số tiền đóng góp</Text>
+                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Tên đồ dùng cần mang</Text>
                       <TextInput
                         value={fundContributionInput}
                         onChangeText={setFundContributionInput}
-                        keyboardType="numeric"
                         style={[styles.miniFieldInput, { color: theme.textPrimary }]}
-                        placeholder="500000"
+                        placeholder="Ví dụ: Áo khoác, Giày đi bộ, Mũ"
                         placeholderTextColor={theme.textMuted}
                       />
                     </View>
 
                     <View style={[styles.singleField, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 12 }]}>
-                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Ghi chú</Text>
+                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Ghi chú thêm</Text>
                       <TextInput
                         value={fundContributionNote}
                         onChangeText={setFundContributionNote}
                         style={[styles.miniFieldInput, { color: theme.textPrimary }]}
-                        placeholder="Ví dụ: Chuyển khoản đợt 1"
+                        placeholder="Ví dụ: Kích cỡ L, Màu xanh"
                         placeholderTextColor={theme.textMuted}
                       />
                     </View>
@@ -2091,74 +2130,62 @@ export function ChatScreen({ ownerId, isDarkMode, theme, currentUser, onNavigate
                     <Pressable style={styles.primaryActionBtn} onPress={handleAddContribution}>
                       <LinearGradient colors={['#06b6d4', '#3b82f6']} style={styles.primaryActionGradient}>
                         <ArrowLeftRight size={16} color="#fff" />
-                        <Text style={styles.primaryActionText}>Ghi nhận đóng góp</Text>
+                        <Text style={styles.primaryActionText}>Thêm vào danh sách</Text>
                       </LinearGradient>
                     </Pressable>
                   </View>
 
                   <View style={[styles.workspaceCard, { backgroundColor: theme.cardGlass, borderColor: theme.border }]}>
-                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Chi tiêu từ quỹ</Text>
+                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Danh sách đồ dùng chung của nhóm</Text>
                     <View style={[styles.singleField, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 12 }]}>
-                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Tên khoản chi</Text>
+                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Danh sách cần mang (mô tả tổng quát)</Text>
                       <TextInput
                         value={fundExpenseTitle}
                         onChangeText={setFundExpenseTitle}
                         style={[styles.miniFieldInput, { color: theme.textPrimary }]}
-                        placeholder="Ví dụ: Cọc homestay"
+                        placeholder="Ví dụ: Áo mưa, Kem chống nắng, Nước uống"
                         placeholderTextColor={theme.textMuted}
                       />
                     </View>
 
                     <View style={[styles.singleField, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 12 }]}>
-                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Số tiền chi</Text>
+                      <Text style={[styles.miniFieldLabel, { color: theme.textSecondary }]}>Số lượng / Chi tiết</Text>
                       <TextInput
                         value={fundExpenseInput}
                         onChangeText={setFundExpenseInput}
-                        keyboardType="numeric"
                         style={[styles.miniFieldInput, { color: theme.textPrimary }]}
-                        placeholder="1200000"
+                        placeholder="Ví dụ: 5 cái, Kích cỡ vừa"
                         placeholderTextColor={theme.textMuted}
                       />
                     </View>
 
                     <Pressable style={[styles.secondaryActionBtn, { backgroundColor: theme.searchBg, borderColor: theme.searchBorder, marginTop: 12 }]} onPress={handleAddExpense}>
                       <Coins size={15} color="#ef4444" />
-                      <Text style={[styles.secondaryActionText, { color: theme.textPrimary }]}>Thêm khoản chi</Text>
+                      <Text style={[styles.secondaryActionText, { color: theme.textPrimary }]}>Lưu danh sách</Text>
                     </Pressable>
                   </View>
 
                   <View style={[styles.workspaceCard, { backgroundColor: theme.cardGlass, borderColor: theme.border }]}>
-                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Lịch sử quỹ</Text>
-                    {selectedGroup.fund.contributions.length === 0 && selectedGroup.fund.expenses.length === 0 ? (
-                      <Text style={[styles.workspaceSubtitle, { color: theme.textSecondary, marginTop: 10 }]}>Chưa có giao dịch nào trong quỹ chuyến đi.</Text>
+                    <Text style={[styles.workspaceTitle, { color: theme.textPrimary }]}>Danh sách đã thêm</Text>
+                    {normalizePackingList(selectedGroup.packingList).length === 0 ? (
+                      <Text style={[styles.workspaceSubtitle, { color: theme.textSecondary, marginTop: 10 }]}>Chưa có đồ dùng nào được thêm vào danh sách.</Text>
                     ) : (
-                      <>
-                        {selectedGroup.fund.contributions.map((item) => (
-                          <View key={`contribution-${item.id}`} style={[styles.financeRow, { borderBottomColor: theme.border }]}>
-                            <View style={styles.financeIconBadge}>
-                              <ArrowLeftRight size={14} color="#10b981" />
-                            </View>
-                            <View style={{ flex: 1 }}>
-                              <Text style={[styles.financeTitle, { color: theme.textPrimary }]}>{item.memberName}</Text>
-                              <Text style={[styles.financeSubtitle, { color: theme.textSecondary }]}>{item.note}</Text>
-                            </View>
-                            <Text style={[styles.financeAmountPositive]}>{formatMoney(item.amount)}</Text>
+                      normalizePackingList(selectedGroup.packingList).map((item, index) => (
+                        <View key={String(item.id || `packing-${index}`)} style={[styles.financeRow, { borderBottomColor: theme.border }]}>
+                          <View style={[styles.financeIconBadge, { backgroundColor: isDarkMode ? 'rgba(16, 185, 129, 0.14)' : 'rgba(16, 185, 129, 0.08)' }]}>
+                            <Coins size={14} color="#10b981" />
                           </View>
-                        ))}
-
-                        {selectedGroup.fund.expenses.map((item) => (
-                          <View key={`expense-${item.id}`} style={[styles.financeRow, { borderBottomColor: theme.border }]}>
-                            <View style={[styles.financeIconBadge, { backgroundColor: isDarkMode ? 'rgba(239, 68, 68, 0.14)' : 'rgba(239, 68, 68, 0.08)' }]}>
-                              <Coins size={14} color="#ef4444" />
-                            </View>
-                            <View style={{ flex: 1 }}>
-                              <Text style={[styles.financeTitle, { color: theme.textPrimary }]}>{item.title}</Text>
-                              <Text style={[styles.financeSubtitle, { color: theme.textSecondary }]}>Khoản chi chung của nhóm</Text>
-                            </View>
-                            <Text style={styles.financeAmountNegative}>- {formatMoney(item.amount)}</Text>
+                          <View style={{ flex: 1 }}>
+                            <Text style={[styles.financeTitle, { color: theme.textPrimary }]}>{item.name}</Text>
+                            {!!item.quantity && (
+                              <Text style={[styles.financeSubtitle, { color: theme.textSecondary }]}>Số lượng / Chi tiết: {item.quantity}</Text>
+                            )}
+                            {!!item.note && item.note !== item.quantity && (
+                              <Text style={[styles.financeSubtitle, { color: theme.textSecondary }]}>Ghi chú: {item.note}</Text>
+                            )}
                           </View>
-                        ))}
-                      </>
+                        </View>
+                      ))
                     )}
                   </View>
                 </ScrollView>

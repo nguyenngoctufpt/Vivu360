@@ -12,8 +12,8 @@ export async function getChatGroup(groupId, requesterId) {
   return response.data.data;
 }
 
-export async function createChatGroup({ name, avatar, ownerId, memberIds = [], itinerary, fund }) {
-  const response = await api.post('/chat/groups', { name, avatar, ownerId, memberIds, itinerary, fund });
+export async function createChatGroup({ name, avatar, ownerId, memberIds = [], itinerary, packingList, fund }) {
+  const response = await api.post('/chat/groups', { name, avatar, ownerId, memberIds, itinerary, packingList, fund });
   return response.data.data;
 }
 
