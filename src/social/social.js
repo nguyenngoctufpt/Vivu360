@@ -350,6 +350,8 @@ export function SocialScreen({ ownerId, isDarkMode, theme, currentUser, onNaviga
   const [friendSearchError, setFriendSearchError] = useState('');
   const [editingPost, setEditingPost] = useState(null);
 
+  const [editingPost, setEditingPost] = useState(null);
+
   const relationFor = userId => friendships.find(item => item.users?.includes(userId));
 
   const handleFriendAction = async (action, targetId) => {
